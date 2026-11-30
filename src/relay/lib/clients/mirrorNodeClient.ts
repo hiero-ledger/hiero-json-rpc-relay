@@ -80,7 +80,13 @@ import type { IOpcodesResponse } from './models/IOpcodesResponse';
 import type { IPrestateResponse } from './models/IPrestateResponse';
 type REQUEST_METHODS = 'GET' | 'POST';
 type MirrorCounterName =
-  'requests' | 'retries' | 'timeouts' | 'timeoutRetries' | 'blockRangeCacheWrites' | 'blockCacheHits';
+  | 'requests'
+  | 'retries'
+  | 'timeouts'
+  | 'timeoutRetries'
+  | 'logSliceFailures'
+  | 'blockRangeCacheWrites'
+  | 'blockCacheHits';
 
 /**
  * A block as stored in the per-block cache. `_src` is set only on entries written by
@@ -525,6 +531,7 @@ export class MirrorNodeClient {
       retries: metricsFactory.counter(METRICS.mirrorNode.retries),
       timeouts: metricsFactory.counter(METRICS.mirrorNode.timeouts),
       timeoutRetries: metricsFactory.counter(METRICS.mirrorNode.timeoutRetries),
+      logSliceFailures: metricsFactory.counter(METRICS.mirrorNode.logSliceFailures),
       blockRangeCacheWrites: metricsFactory.counter(METRICS.mirrorNode.blockRangeCacheWrites),
       blockCacheHits: metricsFactory.counter(METRICS.mirrorNode.blockCacheHits),
     };
@@ -970,11 +977,12 @@ export class MirrorNodeClient {
   }
 
   /**
-   * Increments one of the mirror request, retry, timeout or block cache counters, via the parent thread when called
-   * from a worker.
+   * Increments one of the mirror request, retry, timeout, log slice failure or block cache counters, via the parent
+   * thread when called from a worker.
    *
    * @param counter - Which counter to increment.
-   * @param label - Value of the counter's single label: the mirrored request path, or the block cache hit source.
+   * @param label - Value of the counter's single label: the mirrored request path, the outcome of a failed log slice,
+   *   or the block cache hit source.
    * @param amount - How much to increment by; defaults to 1.
    */
   public incrementMirrorCounter(counter: MirrorCounterName, label: string, amount: number = 1): void {
@@ -2585,13 +2593,17 @@ export class MirrorNodeClient {
     try {
       return await fetchSlice(firstAttemptLimits);
     } catch (error) {
-      const isRetried =
-        sliceRetries.remaining > 0 &&
+      const isRetryableFailure =
         MirrorNodeClient.isRetryableSliceError(error) &&
         !MirrorNodeClient.isLogsSizeError(error, limits) &&
         !isRequestAborted(requestDetails);
 
-      if (!isRetried) {
+      if (!isRetryableFailure) {
+        throw error;
+      }
+
+      if (sliceRetries.remaining === 0) {
+        this.incrementMirrorCounter('logSliceFailures', 'not_retried_limit_reached');
         throw error;
       }
 
@@ -2609,7 +2621,19 @@ export class MirrorNodeClient {
       await waitUnlessAborted(retryDelay, getRequestAbortSignal(requestDetails));
       throwIfRequestAborted(requestDetails);
 
-      return fetchSlice(limits);
+      try {
+        const logs = await fetchSlice(limits);
+        this.incrementMirrorCounter('logSliceFailures', 'retry_succeeded');
+
+        return logs;
+      } catch (retryError) {
+        // a retry that was stopped with the rest of the fetch did not fail
+        if (!isRequestAborted(requestDetails)) {
+          this.incrementMirrorCounter('logSliceFailures', 'retry_failed');
+        }
+
+        throw retryError;
+      }
     }
   }
 

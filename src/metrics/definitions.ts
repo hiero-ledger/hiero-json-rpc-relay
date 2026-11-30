@@ -167,6 +167,14 @@ export const METRICS = {
       help: 'Count of Mirror Node request retries made after an attempt exceeded MIRROR_NODE_TIMEOUT',
       labelNames: ['method'],
     }),
+    logSliceFailures: counter({
+      name: 'rpc_relay_mirror_node_log_slice_failure_count',
+      help:
+        'Count of timestamp slices of a log fetch that failed with a Mirror Node timeout, network error or 5xx, by ' +
+        'what happened next: retry_succeeded, retry_failed, or not_retried_limit_reached (the fetch had used up ' +
+        'MIRROR_NODE_TIMESTAMP_SLICING_MAX_RETRIES)',
+      labelNames: ['outcome'],
+    }),
     phaseDuration: histogram({
       name: 'rpc_relay_mirror_node_phase_duration',
       help:

@@ -86,6 +86,14 @@ describe('eth_getLogs retry of a failed timestamp slice', function () {
 
   const wholeRangeRequests = (): number => restMock.history.get.map(urlOf).filter(isWholeRange).length;
 
+  // how many failed slices ended with the given outcome
+  const sliceFailures = async (outcome: string): Promise<number> => {
+    const metric = await registry.getSingleMetric('rpc_relay_mirror_node_log_slice_failure_count')!.get();
+    const sample = metric.values.find((value) => value.labels.outcome === outcome);
+
+    return sample?.value ?? 0;
+  };
+
   const fetchLogs = (details: RequestDetails = requestDetails): Promise<MirrorNodeContractLog[]> =>
     mirrorNodeClient.getContractResultsLogsWithRetry(details, SLICE_COUNT, { timestamp: TIMESTAMP_RANGE }, undefined);
 
@@ -323,6 +331,124 @@ describe('eth_getLogs retry of a failed timestamp slice', function () {
 
       expect(logs).to.deep.equal([wholeRangeLog]);
       expect(restMock.history.get).to.have.length(1);
+    });
+  });
+
+  describe('metrics', () => {
+    it('counts a retry that succeeded', async () => {
+      restMock.onGet(FAILING_SLICE_REGEX).replyOnce(...serverError());
+      restMock.onGet(LOGS_REGEX).reply(oneNewLog);
+
+      await fetchLogs();
+
+      expect(await sliceFailures('retry_succeeded')).to.equal(1);
+      expect(await sliceFailures('retry_failed')).to.equal(0);
+      expect(await sliceFailures('not_retried_limit_reached')).to.equal(0);
+    });
+
+    it('counts a retry that failed', async () => {
+      restMock.onGet(LOGS_REGEX).reply((config) => {
+        return sliceOf(urlOf(config)) === FAILING_SLICE ? serverError() : oneNewLog();
+      });
+
+      await errorOf(fetchLogs());
+
+      expect(await sliceFailures('retry_succeeded')).to.equal(0);
+      expect(await sliceFailures('retry_failed')).to.equal(1);
+      expect(await sliceFailures('not_retried_limit_reached')).to.equal(0);
+    });
+
+    // one slice at a time, so the order of the failures is fixed
+    withOverriddenEnvsInMochaTest(
+      { MIRROR_NODE_TIMESTAMP_SLICING_MAX_RETRIES: 2, MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY: 1 },
+      () => {
+        it('counts a failed slice that was not retried because the limit was used up', async () => {
+          const attemptsBySlice = new Map<number, number>();
+          restMock.onGet(LOGS_REGEX).reply((config) => {
+            const slice = sliceOf(urlOf(config));
+
+            // every slice fails on its first attempt
+            const attempts = (attemptsBySlice.get(slice) ?? 0) + 1;
+            attemptsBySlice.set(slice, attempts);
+
+            return attempts === 1 ? serverError() : oneNewLog();
+          });
+
+          await errorOf(fetchLogs());
+
+          expect(await sliceFailures('retry_succeeded')).to.equal(2);
+          expect(await sliceFailures('retry_failed')).to.equal(0);
+          expect(await sliceFailures('not_retried_limit_reached')).to.equal(1);
+        });
+      },
+    );
+
+    it('does not count a failure that is never retried', async () => {
+      restMock.onGet(FAILING_SLICE_REGEX).replyOnce(400);
+      restMock.onGet(LOGS_REGEX).reply(oneNewLog);
+
+      await errorOf(fetchLogs());
+
+      expect(await sliceFailures('retry_succeeded')).to.equal(0);
+      expect(await sliceFailures('retry_failed')).to.equal(0);
+      expect(await sliceFailures('not_retried_limit_reached')).to.equal(0);
+    });
+
+    it('does not count a retry that was stopped before it was sent', async () => {
+      (mirrorNodeClient.getMirrorNodeRetryDelay as sinon.SinonStub).returns(5000);
+
+      const caller = new AbortController();
+      const abandonedRequestDetails = new RequestDetails({
+        requestId: 'ethGetLogsSliceRetryTest',
+        ipAddress: '0.0.0.0',
+        abortSignal: caller.signal,
+      });
+      restMock.onGet(LOGS_REGEX).reply((config) => {
+        return sliceOf(urlOf(config)) === FAILING_SLICE ? serverError() : oneNewLog();
+      });
+
+      const pending = errorOf(fetchLogs(abandonedRequestDetails));
+      // the failed slice is waiting for its retry by now
+      setTimeout(() => caller.abort(requestAbortReason('client gone')), 50);
+      await pending;
+
+      expect(await sliceFailures('retry_succeeded')).to.equal(0);
+      expect(await sliceFailures('retry_failed')).to.equal(0);
+      expect(await sliceFailures('not_retried_limit_reached')).to.equal(0);
+    });
+
+    it('does not count a retry that was stopped while it was in flight', async () => {
+      const caller = new AbortController();
+      const abandonedRequestDetails = new RequestDetails({
+        requestId: 'ethGetLogsSliceRetryTest',
+        ipAddress: '0.0.0.0',
+        abortSignal: caller.signal,
+      });
+
+      let failingSliceAttempts = 0;
+      restMock.onGet(LOGS_REGEX).reply((config) => {
+        if (sliceOf(urlOf(config)) !== FAILING_SLICE) {
+          return oneNewLog();
+        }
+
+        failingSliceAttempts++;
+        if (failingSliceAttempts === 1) {
+          return serverError();
+        }
+
+        // the retry is still waiting for its response when the caller leaves
+        setTimeout(() => caller.abort(requestAbortReason('client gone')), 20);
+
+        return new Promise((resolve) => setTimeout(() => resolve(oneNewLog()), 500));
+      });
+
+      const error = await errorOf(fetchLogs(abandonedRequestDetails));
+
+      expect(isRequestAbortedError(error)).to.equal(true);
+      expect(failingSliceAttempts).to.equal(2);
+      expect(await sliceFailures('retry_succeeded')).to.equal(0);
+      expect(await sliceFailures('retry_failed')).to.equal(0);
+      expect(await sliceFailures('not_retried_limit_reached')).to.equal(0);
     });
   });
 
