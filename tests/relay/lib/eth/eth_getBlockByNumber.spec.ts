@@ -61,7 +61,6 @@ import {
   LATEST_BLOCK_QUERY,
   LATEST_BLOCK_RESPONSE,
   LINKS_NEXT_RES,
-  LOG_QUERY,
   LOGS_RESPONSE_MOCK,
   MAX_GAS_LIMIT_HEX,
   MAX_GAS_LIMIT2_HEX,
@@ -466,7 +465,14 @@ describe('@ethGetBlockByNumber using MirrorNode', async function () {
 
     restMock.onGet(LATEST_BLOCK_QUERY).reply(200, JSON.stringify(LATEST_BLOCK_RESPONSE));
     restMock.onGet(CONTRACT_QUERY).reply(200, JSON.stringify(CONTRACT_RESPONSE_MOCK));
-    restMock.onGet(LOG_QUERY).reply(200, JSON.stringify(LOGS_RESPONSE_MOCK));
+    // the block has more than 100 transactions, so its logs are fetched in timestamp slices:
+    // the first slice returns the logs and the other slices are empty
+    const firstSliceLogQuery = new RegExp(
+      `contracts/results/logs\\?timestamp=gte:${BLOCK_WITH_SYN_TXN.timestamp.from}&timestamp=lt:`,
+    );
+    const anySliceLogQuery = /contracts\/results\/logs\?timestamp=gte:[\d.]+&timestamp=lte?:/;
+    restMock.onGet(firstSliceLogQuery).reply(200, JSON.stringify(LOGS_RESPONSE_MOCK));
+    restMock.onGet(anySliceLogQuery).reply(200, JSON.stringify({ logs: [] }));
     restMock
       .onGet(`network/fees?timestamp=lte:${BLOCK_WITH_SYN_TXN.timestamp.to}`)
       .reply(200, JSON.stringify(DEFAULT_NETWORK_FEES));
