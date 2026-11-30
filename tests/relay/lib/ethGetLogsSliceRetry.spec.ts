@@ -10,6 +10,7 @@ import sinon from 'sinon';
 import { ConfigService } from '../../../src/config-service/services';
 import { MirrorNodeClient } from '../../../src/relay/lib/clients';
 import { predefined } from '../../../src/relay/lib/errors/JsonRpcError';
+import { MirrorNodeClientError } from '../../../src/relay/lib/errors/MirrorNodeClientError';
 import { CacheClientFactory } from '../../../src/relay/lib/factories/cacheClientFactory';
 import { createLogsCallLimits } from '../../../src/relay/lib/services/ethService/ethCommonService/commonWorker';
 import { type MirrorNodeContractLog, RequestDetails } from '../../../src/relay/lib/types';
@@ -156,19 +157,18 @@ describe('eth_getLogs retry of a failed timestamp slice', function () {
       expect(failingSliceRequestTimes[1] - failingSliceRequestTimes[0]).to.be.at.least(retryDelayMs - 10);
     });
 
-    it('retries a slice only once', async () => {
+    it('retries a slice only once, then returns its error without fetching the whole range', async () => {
       restMock.onGet(LOGS_REGEX).reply((config) => {
-        const url = urlOf(config);
-        if (isWholeRange(url)) {
-          return oneNewLog();
-        }
-
-        return sliceOf(url) === FAILING_SLICE ? serverError() : oneNewLog();
+        return sliceOf(urlOf(config)) === FAILING_SLICE ? serverError() : oneNewLog();
       });
 
-      await fetchLogs();
+      const error = await errorOf(fetchLogs());
 
+      expect(error).to.be.instanceOf(MirrorNodeClientError);
+      expect((error as MirrorNodeClientError).statusCode).to.equal(500);
+      expect((error as MirrorNodeClientError).message).to.equal('Internal error');
       expect(sliceRequests(FAILING_SLICE)).to.equal(2);
+      expect(wholeRangeRequests()).to.equal(0);
     });
   });
 
@@ -180,73 +180,56 @@ describe('eth_getLogs retry of a failed timestamp slice', function () {
         it('stops retrying once the limit is used up', async () => {
           const attemptsBySlice = new Map<number, number>();
           restMock.onGet(LOGS_REGEX).reply((config) => {
-            const url = urlOf(config);
-            if (isWholeRange(url)) {
-              return oneNewLog();
-            }
+            const slice = sliceOf(urlOf(config));
 
             // every slice fails on its first attempt
-            const attempts = (attemptsBySlice.get(sliceOf(url)) ?? 0) + 1;
-            attemptsBySlice.set(sliceOf(url), attempts);
+            const attempts = (attemptsBySlice.get(slice) ?? 0) + 1;
+            attemptsBySlice.set(slice, attempts);
 
             return attempts === 1 ? serverError() : oneNewLog();
           });
 
-          await fetchLogs();
+          const error = await errorOf(fetchLogs());
 
+          expect(error).to.be.instanceOf(MirrorNodeClientError);
           expect(sliceRequests(FIRST_SLICE)).to.equal(2);
           expect(sliceRequests(FAILING_SLICE)).to.equal(2);
           // the third failure has no retry left, and it ends the sliced fetch before the last slice starts
           expect(sliceRequests(THIRD_SLICE)).to.equal(1);
           expect(sliceRequests(LAST_SLICE)).to.equal(0);
+          expect(wholeRangeRequests()).to.equal(0);
         });
       },
     );
 
     withOverriddenEnvsInMochaTest({ MIRROR_NODE_TIMESTAMP_SLICING_MAX_RETRIES: 0 }, () => {
-      it('does not retry a slice when the limit is 0', async () => {
+      it('returns the error of the first failure when the limit is 0', async () => {
         restMock.onGet(FAILING_SLICE_REGEX).replyOnce(...serverError());
         restMock.onGet(LOGS_REGEX).reply(oneNewLog);
 
-        await fetchLogs();
+        const error = await errorOf(fetchLogs());
 
+        expect(error).to.be.instanceOf(MirrorNodeClientError);
         expect(sliceRequests(FAILING_SLICE)).to.equal(1);
+        expect(wholeRangeRequests()).to.equal(0);
       });
     });
   });
 
   describe('errors that are not retried', () => {
     for (const status of [400, 429]) {
-      it(`does not fetch the slice again after a ${status} response`, async () => {
+      it(`returns the error of a ${status} response without fetching the slice again`, async () => {
         restMock.onGet(FAILING_SLICE_REGEX).replyOnce(status);
         restMock.onGet(LOGS_REGEX).reply(oneNewLog);
 
-        await fetchLogs();
+        const error = await errorOf(fetchLogs());
 
+        expect(error).to.be.instanceOf(MirrorNodeClientError);
+        expect((error as MirrorNodeClientError).statusCode).to.equal(status);
         expect(sliceRequests(FAILING_SLICE)).to.equal(1);
+        expect(wholeRangeRequests()).to.equal(0);
       });
     }
-
-    withOverriddenEnvsInMochaTest({ MIRROR_NODE_PAGINATION_MAX: 2 }, () => {
-      it('does not fetch the slice again after it reached its page cap', async () => {
-        restMock.onGet(LOGS_REGEX).reply((config) => {
-          const url = urlOf(config);
-          if (isWholeRange(url) || sliceOf(url) !== FAILING_SLICE) {
-            return oneNewLog();
-          }
-
-          // the slice always has one more page
-          const nextPage = `/api/v1/contracts/results/logs?timestamp=gte:${FAILING_SLICE}.000000000&page=${nextLogIndex}`;
-
-          return [200, JSON.stringify({ logs: [log(nextLogIndex++)], links: { next: nextPage } })];
-        });
-
-        await fetchLogs();
-
-        // two pages of the one attempt
-        expect(sliceRequests(FAILING_SLICE)).to.equal(2);
-      });
-    });
 
     it('does not fetch the slice again after its immature records ran out of attempts', async () => {
       const immatureAttempts = 2;
@@ -295,6 +278,51 @@ describe('eth_getLogs retry of a failed timestamp slice', function () {
       expect(wholeRangeRequests()).to.equal(0);
       // the wait for the retry ends with the request instead of running to its end
       expect(elapsedMs).to.be.lessThan(retryDelayMs / 2);
+    });
+  });
+
+  describe('sequential fetch of the whole range', () => {
+    withOverriddenEnvsInMochaTest({ MIRROR_NODE_PAGINATION_MAX: 2 }, () => {
+      it('is used after a slice reached its page cap, without fetching that slice again', async () => {
+        const wholeRangeLog = log(500);
+        restMock.onGet(LOGS_REGEX).reply((config) => {
+          const url = urlOf(config);
+          if (isWholeRange(url)) {
+            return [200, JSON.stringify({ logs: [wholeRangeLog] })];
+          }
+
+          if (sliceOf(url) !== FAILING_SLICE) {
+            return oneNewLog();
+          }
+
+          // the slice always has one more page
+          const nextPage = `/api/v1/contracts/results/logs?timestamp=gte:${FAILING_SLICE}.000000000&page=${nextLogIndex}`;
+
+          return [200, JSON.stringify({ logs: [log(nextLogIndex++)], links: { next: nextPage } })];
+        });
+
+        const logs = await fetchLogs();
+
+        expect(logs).to.deep.equal([wholeRangeLog]);
+        // two pages of the one attempt
+        expect(sliceRequests(FAILING_SLICE)).to.equal(2);
+        expect(wholeRangeRequests()).to.equal(1);
+      });
+    });
+
+    it('is used when the timestamp range cannot be split, before any slice is requested', async () => {
+      const wholeRangeLog = log(500);
+      restMock.onGet(LOGS_REGEX).reply(200, JSON.stringify({ logs: [wholeRangeLog] }));
+
+      const logs = await mirrorNodeClient.getContractResultsLogsWithRetry(
+        requestDetails,
+        SLICE_COUNT,
+        { timestamp: ['gte:invalid', 'lte:also-invalid'] },
+        undefined,
+      );
+
+      expect(logs).to.deep.equal([wholeRangeLog]);
+      expect(restMock.history.get).to.have.length(1);
     });
   });
 

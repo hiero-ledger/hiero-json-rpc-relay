@@ -1983,7 +1983,8 @@ export class MirrorNodeClient {
    * Shared by both generic and address-specific log retrieval methods to eliminate duplication.
    *
    * Attempts timestamp slicing when sliceCount > 1 and timestamp range is provided.
-   * Falls back to sequential pagination on recoverable errors or when slicing is not applicable.
+   * Falls back to sequential pagination when slicing is not applicable, the range cannot be split, or a slice
+   * reached its page cap. Any other error from the slices is thrown to the caller.
    *
    * @param apiEndpoint - API endpoint to use for log retrieval
    * @param pathLabel - Template path for error handling categorization
@@ -2023,33 +2024,27 @@ export class MirrorNodeClient {
           slicesLimits,
         );
       } catch (error) {
-        // Determine if error is recoverable (should fallback to sequential) vs fatal (should propagate).
-        // Recoverable errors: timestamp format issues, API errors during slicing (slicing is optional optimization).
-        // Fatal errors: immature records (indicates data consistency issue that won't be fixed by sequential).
+        // The range could not be split: no request was sent yet, so nothing is fetched twice.
         const isTimestampError =
           error instanceof Error &&
           (error.message.startsWith('Invalid timestamp range') || error.message.startsWith('Invalid Hedera timestamp'));
-        const isApiError = error instanceof MirrorNodeClientError;
-        const isImmatureRecordsError =
-          error !== null &&
-          typeof error === 'object' &&
-          'code' in error &&
-          (error as { code: number }).code === predefined.DEPENDENT_SERVICE_IMMATURE_RECORDS.code;
 
-        // Immature records should propagate - sequential won't resolve data maturity issues.
-        // Size errors too: a sequential retry would only download the same oversized logs again.
-        if (isImmatureRecordsError || MirrorNodeClient.isLogsSizeError(error, limits)) {
+        // A slice had more pages than a slice may have; the sequential fetch has a higher page cap.
+        const isSlicePageCapError = error instanceof JsonRpcError && error.code === predefined.PAGINATION_MAX(0).code;
+
+        const isSizeLimitError = MirrorNodeClient.isLogsSizeError(error, limits);
+        const isFetchedSequentially = (isTimestampError || isSlicePageCapError) && !isSizeLimitError;
+
+        // Any other error goes to the caller: fetching the whole range again would only repeat the load.
+        if (!isFetchedSequentially) {
           throw error;
         }
 
-        // Log recoverable errors and fallback to sequential
-        if (isTimestampError || isApiError) {
-          this.logger.warn(
-            'Timestamp slicing failed (%s), falling back to sequential: %s',
-            isTimestampError ? 'configuration error' : 'API error',
-            error instanceof Error ? error.message : String(error),
-          );
-        }
+        this.logger.warn(
+          'Timestamp slicing failed (%s), falling back to sequential: %s',
+          isTimestampError ? 'configuration error' : 'slice page cap reached',
+          (error as Error).message,
+        );
 
         slicesLimits?.budget.release(slicesLimits.budget.usedBytes);
       }
