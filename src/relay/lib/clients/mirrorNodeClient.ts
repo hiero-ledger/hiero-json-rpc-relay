@@ -66,7 +66,12 @@ import type {
   QueryParamObject,
   QueryParamValue,
 } from '../types/mirrorNode';
-import { getRequestAbortSignal, isRequestAborted, throwIfRequestAborted } from '../utils/requestAbort';
+import {
+  getRequestAbortSignal,
+  isRequestAborted,
+  throwIfRequestAborted,
+  waitUnlessAborted,
+} from '../utils/requestAbort';
 import { estimateLogsResponseSize, ResponseSizeBudget } from '../utils/responseSizeBudget';
 import constants from './../constants';
 import type { ICacheClient } from './cache/ICacheClient';
@@ -2521,7 +2526,7 @@ export class MirrorNodeClient {
    * @returns Mature contract logs results for the slice
    * @throws DEPENDENT_SERVICE_IMMATURE_RECORDS if immature records persist after all attempts
    */
-  private async fetchLogSliceWithRetry(
+  private async fetchLogSliceWithImmatureRetry(
     apiEndpoint: string,
     pathLabel: string,
     requestDetails: RequestDetails,
@@ -2558,6 +2563,73 @@ export class MirrorNodeClient {
   }
 
   /**
+   * Fetches a timestamp slice, and fetches it once more when the first attempt fails with a Mirror Node timeout,
+   * network error or 5xx response and the sliced fetch still has retries left.
+   *
+   * The bytes the failed attempt charged to the size limits are released before the retry, so the same logs are
+   * never counted twice.
+   *
+   * @param fetchSlice - Fetches the slice from its first page, charging the given size limits
+   * @param sliceRetries - Retries left for the sliced fetch, shared by all of its slices
+   * @param requestDetails - Request details of the sliced fetch, aborted once the fetch is stopped
+   * @param limits - Optional size limits of the `eth_getLogs` call the logs are fetched for
+   * @returns Mature contract logs results for the slice
+   * @throws The error of the first attempt when it is not retried, or else the error of the retry
+   */
+  private async fetchLogSliceWithErrorRetry(
+    fetchSlice: (attemptLimits?: ILogsSizeLimits) => Promise<MirrorNodeContractLog[]>,
+    sliceRetries: { remaining: number },
+    requestDetails: RequestDetails,
+    limits?: ILogsSizeLimits,
+  ): Promise<MirrorNodeContractLog[]> {
+    const firstAttemptLimits: ILogsSizeLimits | undefined = limits && {
+      ...limits,
+      budget: limits.budget.createChild(),
+    };
+
+    try {
+      return await fetchSlice(firstAttemptLimits);
+    } catch (error) {
+      const isRetried =
+        sliceRetries.remaining > 0 &&
+        MirrorNodeClient.isRetryableSliceError(error) &&
+        !MirrorNodeClient.isLogsSizeError(error, limits) &&
+        !isRequestAborted(requestDetails);
+
+      if (!isRetried) {
+        throw error;
+      }
+
+      sliceRetries.remaining--;
+      firstAttemptLimits?.budget.release(firstAttemptLimits.budget.usedBytes);
+
+      const retryDelay = this.getMirrorNodeRetryDelay();
+      this.logger.debug(
+        'Timestamp slice failed, retrying after %sms (retries left for this fetch: %s): %s',
+        retryDelay,
+        sliceRetries.remaining,
+        (error as Error).message,
+      );
+
+      await waitUnlessAborted(retryDelay, getRequestAbortSignal(requestDetails));
+      throwIfRequestAborted(requestDetails);
+
+      return fetchSlice(limits);
+    }
+  }
+
+  /**
+   * Reports whether a failed slice is worth fetching again: a Mirror Node timeout, network error or 5xx response.
+   * A 4xx response would only be answered the same way again.
+   *
+   * @param error - The value thrown while fetching the slice.
+   * @returns `true` for a Mirror Node error with a status of 500 or above, which network errors are mapped to as well.
+   */
+  private static isRetryableSliceError(error: unknown): boolean {
+    return error instanceof MirrorNodeClientError && error.statusCode >= 500;
+  }
+
+  /**
    * Executes timestamp slices with bounded concurrency for parallel log retrieval.
    * Uses a sliding window approach to maintain constant request throughput.
    * Collects all results first, then performs deduplication to avoid race conditions.
@@ -2583,6 +2655,7 @@ export class MirrorNodeClient {
   ): Promise<MirrorNodeContractLog[]> {
     const concurrency: number = ConfigService.get('MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY');
     const maxAttempts = this.getMirrorNodeRequestRetryCount();
+    const sliceRetries = { remaining: ConfigService.get('MIRROR_NODE_TIMESTAMP_SLICING_MAX_RETRIES') };
     const sliceResults: MirrorNodeContractLog[][] = [];
     const activeRequestsPool = new Set<Promise<void>>();
 
@@ -2606,8 +2679,8 @@ export class MirrorNodeClient {
       sliceResults.push([]); // Pre-allocate slot for ordered results
 
       // Start fetch request for the particular slice
-      const activeRequest = (async (): Promise<void> => {
-        const data = await this.fetchLogSliceWithRetry(
+      const fetchSlice = (attemptLimits?: ILogsSizeLimits): Promise<MirrorNodeContractLog[]> =>
+        this.fetchLogSliceWithImmatureRetry(
           apiEndpoint,
           pathLabel,
           slicesRequestDetails,
@@ -2615,8 +2688,11 @@ export class MirrorNodeClient {
           maxAttempts,
           contractLogsResultsParams,
           limitOrderParams,
-          limits,
+          attemptLimits,
         );
+
+      const activeRequest = (async (): Promise<void> => {
+        const data = await this.fetchLogSliceWithErrorRetry(fetchSlice, sliceRetries, slicesRequestDetails, limits);
         sliceResults[sliceIndex] = data;
       })();
 
