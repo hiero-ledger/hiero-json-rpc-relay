@@ -94,6 +94,14 @@ describe('eth_getLogs retry of a failed timestamp slice', function () {
     return sample?.value ?? 0;
   };
 
+  // how many times the whole range was fetched sequentially after slicing, for the given reason
+  const sequentialFallbacks = async (reason: string): Promise<number> => {
+    const metric = await registry.getSingleMetric('rpc_relay_mirror_node_log_sequential_fallback_count')!.get();
+    const sample = metric.values.find((value) => value.labels.reason === reason);
+
+    return sample?.value ?? 0;
+  };
+
   const fetchLogs = (details: RequestDetails = requestDetails): Promise<MirrorNodeContractLog[]> =>
     mirrorNodeClient.getContractResultsLogsWithRetry(details, SLICE_COUNT, { timestamp: TIMESTAMP_RANGE }, undefined);
 
@@ -315,6 +323,8 @@ describe('eth_getLogs retry of a failed timestamp slice', function () {
         // two pages of the one attempt
         expect(sliceRequests(FAILING_SLICE)).to.equal(2);
         expect(wholeRangeRequests()).to.equal(1);
+        expect(await sequentialFallbacks('slice_page_cap')).to.equal(1);
+        expect(await sequentialFallbacks('invalid_range')).to.equal(0);
       });
     });
 
@@ -331,6 +341,42 @@ describe('eth_getLogs retry of a failed timestamp slice', function () {
 
       expect(logs).to.deep.equal([wholeRangeLog]);
       expect(restMock.history.get).to.have.length(1);
+      expect(await sequentialFallbacks('invalid_range')).to.equal(1);
+      expect(await sequentialFallbacks('slice_page_cap')).to.equal(0);
+    });
+
+    it('is not counted when the slices return the logs', async () => {
+      restMock.onGet(LOGS_REGEX).reply(oneNewLog);
+
+      await fetchLogs();
+
+      expect(await sequentialFallbacks('slice_page_cap')).to.equal(0);
+      expect(await sequentialFallbacks('invalid_range')).to.equal(0);
+    });
+
+    it('is not counted when a slice error is returned to the caller', async () => {
+      restMock.onGet(LOGS_REGEX).reply((config) => {
+        return sliceOf(urlOf(config)) === FAILING_SLICE ? serverError() : oneNewLog();
+      });
+
+      await errorOf(fetchLogs());
+
+      expect(await sequentialFallbacks('slice_page_cap')).to.equal(0);
+      expect(await sequentialFallbacks('invalid_range')).to.equal(0);
+    });
+
+    it('is not counted for a fetch that was never sliced', async () => {
+      restMock.onGet(LOGS_REGEX).reply(oneNewLog);
+
+      await mirrorNodeClient.getContractResultsLogsWithRetry(
+        requestDetails,
+        1,
+        { timestamp: TIMESTAMP_RANGE },
+        undefined,
+      );
+
+      expect(await sequentialFallbacks('slice_page_cap')).to.equal(0);
+      expect(await sequentialFallbacks('invalid_range')).to.equal(0);
     });
   });
 

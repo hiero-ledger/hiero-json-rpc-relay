@@ -85,6 +85,7 @@ type MirrorCounterName =
   | 'timeouts'
   | 'timeoutRetries'
   | 'logSliceFailures'
+  | 'logSequentialFallbacks'
   | 'blockRangeCacheWrites'
   | 'blockCacheHits';
 
@@ -532,6 +533,7 @@ export class MirrorNodeClient {
       timeouts: metricsFactory.counter(METRICS.mirrorNode.timeouts),
       timeoutRetries: metricsFactory.counter(METRICS.mirrorNode.timeoutRetries),
       logSliceFailures: metricsFactory.counter(METRICS.mirrorNode.logSliceFailures),
+      logSequentialFallbacks: metricsFactory.counter(METRICS.mirrorNode.logSequentialFallbacks),
       blockRangeCacheWrites: metricsFactory.counter(METRICS.mirrorNode.blockRangeCacheWrites),
       blockCacheHits: metricsFactory.counter(METRICS.mirrorNode.blockCacheHits),
     };
@@ -977,12 +979,12 @@ export class MirrorNodeClient {
   }
 
   /**
-   * Increments one of the mirror request, retry, timeout, log slice failure or block cache counters, via the parent
-   * thread when called from a worker.
+   * Increments one of the mirror request, retry, timeout, log slice failure, log sequential fallback or block cache
+   * counters, via the parent thread when called from a worker.
    *
    * @param counter - Which counter to increment.
    * @param label - Value of the counter's single label: the mirrored request path, the outcome of a failed log slice,
-   *   or the block cache hit source.
+   *   the reason for a sequential fallback, or the block cache hit source.
    * @param amount - How much to increment by; defaults to 1.
    */
   public incrementMirrorCounter(counter: MirrorCounterName, label: string, amount: number = 1): void {
@@ -2053,6 +2055,8 @@ export class MirrorNodeClient {
           isTimestampError ? 'configuration error' : 'slice page cap reached',
           (error as Error).message,
         );
+
+        this.incrementMirrorCounter('logSequentialFallbacks', isTimestampError ? 'invalid_range' : 'slice_page_cap');
 
         slicesLimits?.budget.release(slicesLimits.budget.usedBytes);
       }

@@ -175,6 +175,14 @@ export const METRICS = {
         'MIRROR_NODE_TIMESTAMP_SLICING_MAX_RETRIES)',
       labelNames: ['outcome'],
     }),
+    logSequentialFallbacks: counter({
+      name: 'rpc_relay_mirror_node_log_sequential_fallback_count',
+      help:
+        'Count of log fetches that fetched the whole range sequentially after timestamp slicing did not return it, ' +
+        'by reason: slice_page_cap (a slice reached MIRROR_NODE_PAGINATION_MAX) or invalid_range (the timestamp ' +
+        'range could not be split)',
+      labelNames: ['reason'],
+    }),
     phaseDuration: histogram({
       name: 'rpc_relay_mirror_node_phase_duration',
       help:
