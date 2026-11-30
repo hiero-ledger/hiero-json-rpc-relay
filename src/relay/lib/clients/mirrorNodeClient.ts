@@ -2615,12 +2615,7 @@ export class MirrorNodeClient {
       firstAttemptLimits?.budget.release(firstAttemptLimits.budget.usedBytes);
 
       const retryDelay = this.getMirrorNodeRetryDelay();
-      this.logger.debug(
-        'Timestamp slice failed, retrying after %sms (retries left for this fetch: %s): %s',
-        retryDelay,
-        sliceRetries.remaining,
-        (error as Error).message,
-      );
+      this.logger.debug('Timestamp slice failed, retrying after %sms: %s', retryDelay, (error as Error).message);
 
       await waitUnlessAborted(retryDelay, getRequestAbortSignal(requestDetails));
       throwIfRequestAborted(requestDetails);
