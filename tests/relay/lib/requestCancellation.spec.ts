@@ -23,8 +23,10 @@ import {
   type TransactionPoolService,
   type TransactionTracingService,
 } from '../../../src/relay/lib/services';
+import { getLogs } from '../../../src/relay/lib/services/ethService/ethCommonService/commonWorker';
 import { FeeService } from '../../../src/relay/lib/services/ethService/feeService/FeeService';
 import type HAPIService from '../../../src/relay/lib/services/hapiService/hapiService';
+import { type IWorkerContext } from '../../../src/relay/lib/services/workersService/workerContext';
 import { type ContractAction, type MirrorNodeBlock, RequestDetails } from '../../../src/relay/lib/types';
 import {
   getRequestAbortSignal,
@@ -278,6 +280,54 @@ describe('Request cancellation', function () {
 
       expect(isRequestAbortedError(error)).to.equal(true);
       expect(restMock.history.get.length).to.be.lessThan(ADDRESSES.length);
+    });
+
+    it('stops fetching the other addresses of an eth_getLogs call once one of them has failed', async () => {
+      const addresses = ADDRESSES.slice(0, 5);
+      const failingAddress = addresses[0];
+      const requestDetails = new RequestDetails({ requestId: 'test-request-id', ipAddress: '0.0.0.0' });
+      const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+      sinon.stub(commonService, 'validateBlockRangeAndAddTimestampToParams').callsFake(async (params) => {
+        params.timestamp = ['gte:1707944548.000000000', 'lte:1707944552.000000000'];
+        return true;
+      });
+
+      restMock.onGet(LOGS_QUERY_REGEX).reply(async (config) => {
+        const address = config.url?.match(/contracts\/(0x[0-9a-f]+)\//)?.[1];
+        if (address === failingAddress) {
+          // fail while the other addresses are in the middle of their pages
+          await delay(30);
+          return [400, JSON.stringify({ _status: { messages: [{ message: 'Bad request' }] } })];
+        }
+
+        // every other address always has one more page
+        await delay(10);
+        const nextPage = `/api/v1/contracts/${address}/results/logs?page=next`;
+
+        return [200, JSON.stringify({ logs: [], links: { next: nextPage } })];
+      });
+
+      const error = await getLogs(
+        { commonService } as unknown as IWorkerContext,
+        null,
+        '0x1',
+        '0x2',
+        addresses,
+        null,
+        requestDetails,
+      ).then(
+        () => null,
+        (err: unknown) => err,
+      );
+
+      expect(error).to.not.equal(null);
+      expect(isRequestAbortedError(error)).to.equal(false);
+
+      // the other addresses ask for no further page once the call has failed
+      const requestsAtFailure = restMock.history.get.length;
+      await delay(100);
+      expect(restMock.history.get.length).to.equal(requestsAtFailure);
     });
 
     it('fetches every address when the request is not abandoned', async () => {
