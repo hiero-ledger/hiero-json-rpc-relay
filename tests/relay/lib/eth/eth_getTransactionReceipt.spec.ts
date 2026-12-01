@@ -9,6 +9,7 @@ import { JsonRpcError } from '../../../../src/relay';
 import constants from '../../../../src/relay/lib/constants';
 import { type Block } from '../../../../src/relay/lib/model';
 import { RequestDetails } from '../../../../src/relay/lib/types';
+import { requestAbortReason } from '../../../../src/relay/lib/utils/requestAbort';
 import RelayAssertions from '../../assertions';
 import { defaultErrorMessageHex, withOverriddenEnvsInMochaTest } from '../../helpers';
 import {
@@ -734,5 +735,253 @@ describe('@ethGetTransactionReceipt eth_getTransactionReceipt tests', async func
 
     expect(receipt?.contractAddress).to.equal(deployment.address);
     expect(receipt?.to).to.be.null;
+  });
+
+  describe('cumulativeGasUsed', function () {
+    const block = 4242;
+    const firstPage = `contracts/results?block.number=${block}&limit=100&order=asc&hbar=false`;
+    const pageAfter = (timestamp: number): string =>
+      `contracts/results?block.number=${block}&limit=100&order=asc&timestamp=gt:${timestamp}&hbar=false`;
+    const cacheKey = `${constants.CACHE_KEY.CUMULATIVE_GAS}_${block}`;
+
+    const exampleGas = [21_000, 0, 50_000, 30_000, 0, 40_000, 0, 10_000, 0, 25_000];
+    const exampleTotals = [21_000, 21_000, 71_000, 101_000, 101_000, 141_000, 141_000, 151_000, 151_000, 176_000];
+    const exampleBlockGas = 176_000;
+
+    const transactionService = ethImpl['transactionService'] as unknown as {
+      getCumulativeGasUsed: (...args: unknown[]) => Promise<unknown>;
+    };
+
+    const hex = (gas: number): string => `0x${gas.toString(16)}`;
+
+    let receiptCount = 0;
+    const mockReceipt = (transactionIndex: number, gasUsed: number | null, blockGasUsed: number | null): string => {
+      const hash = `0x${'ab'.repeat(28)}${(0x10000000 + ++receiptCount).toString(16)}`;
+      restMock.onGet(`contracts/results/${hash}?hbar=false`).reply(
+        200,
+        JSON.stringify({
+          ...defaultDetailedContractResultByHash,
+          hash,
+          block_number: block,
+          transaction_index: transactionIndex,
+          gas_used: gasUsed,
+          block_gas_used: blockGasUsed,
+        }),
+      );
+      return hash;
+    };
+
+    const page = (gasByIndex: [number, number][], next: string | null = null): string =>
+      JSON.stringify({
+        results: gasByIndex.map(([index, gas]) => ({ block_number: block, transaction_index: index, gas_used: gas })),
+        links: { next: next && `/api/v1/${next}` },
+      });
+
+    const examplePage = (from: number, to: number): [number, number][] =>
+      exampleGas.slice(from, to).map((gas, i): [number, number] => [from + i, gas]);
+
+    const walkRequests = (): string[] =>
+      restMock.history.get
+        .map(({ url }) => url ?? '')
+        .filter((url) => url.startsWith(`contracts/results?block.number=${block}&`));
+
+    const cumulativeGasOf = async (hash: string, details = requestDetails): Promise<string | undefined> =>
+      (await ethImpl.getTransactionReceipt(hash, details))?.cumulativeGasUsed;
+
+    const waitUntil = async (condition: () => boolean, timeoutMs = 2000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!condition()) {
+        if (Date.now() > deadline) {
+          throw new Error(`waitUntil: condition not met within ${timeoutMs}ms`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    };
+
+    beforeEach(() => {
+      restMock.onGet(`contracts/${defaultDetailedContractResultByHash.created_contract_ids[0]}`).reply(404);
+      stubBlockAndFeesFunc(sandbox);
+      restMock.resetHistory();
+    });
+
+    it('walks the block once and answers its later receipts from the cache', async function () {
+      restMock.onGet(firstPage).reply(200, page(examplePage(0, 5), pageAfter(1)));
+      restMock.onGet(pageAfter(1)).reply(200, page(examplePage(5, 10)));
+      const hashes = exampleGas.map((gas, index) => mockReceipt(index, gas, exampleBlockGas));
+
+      expect(await cumulativeGasOf(hashes[0])).to.equal(hex(exampleTotals[0]));
+      expect(walkRequests(), 'the first transaction adds only its own gas').to.be.empty;
+
+      for (let index = 1; index < hashes.length; index++) {
+        expect(await cumulativeGasOf(hashes[index]), `transaction ${index}`).to.equal(hex(exampleTotals[index]));
+      }
+
+      expect(walkRequests()).to.deep.equal([firstPage, pageAfter(1)]);
+      expect(await cacheService.get(cacheKey, 'test')).to.deep.equal([
+        [0, 21_000],
+        [2, 71_000],
+        [3, 101_000],
+        [5, 141_000],
+        [7, 151_000],
+        [9, 176_000],
+      ]);
+    });
+
+    it('makes parallel receipts of the block wait for one walk', async function () {
+      const getCumulativeGasUsed = sandbox.spy(transactionService, 'getCumulativeGasUsed');
+      restMock.onGet(firstPage).reply(async () => {
+        await waitUntil(() => getCumulativeGasUsed.callCount === exampleGas.length);
+        return [200, page(examplePage(0, 5), pageAfter(1))];
+      });
+      restMock.onGet(pageAfter(1)).reply(200, page(examplePage(5, 10)));
+      const hashes = exampleGas.map((gas, index) => mockReceipt(index, gas, exampleBlockGas));
+
+      const totals = await Promise.all(hashes.map((hash) => cumulativeGasOf(hash)));
+
+      expect(totals).to.deep.equal(exampleTotals.map(hex));
+      expect(walkRequests()).to.deep.equal([firstPage, pageAfter(1)]);
+    });
+
+    it('reports no gas without walking when the block used none', async function () {
+      expect(await cumulativeGasOf(mockReceipt(3, 0, 0))).to.equal('0x0');
+      expect(await cumulativeGasOf(mockReceipt(3, null, 0))).to.equal('0x0');
+      expect(walkRequests()).to.be.empty;
+    });
+
+    it("reports the transaction's own gas without walking when it used all of the block's gas", async function () {
+      expect(await cumulativeGasOf(mockReceipt(5, 40_000, 40_000))).to.equal(hex(40_000));
+      expect(walkRequests()).to.be.empty;
+    });
+
+    it("does not cache totals that miss some of the block's gas, and walks again for the next receipt", async function () {
+      let firstPageRequests = 0;
+      restMock.onGet(firstPage).reply(() => [
+        200,
+        ++firstPageRequests === 1
+          ? page([[0, 21_000]])
+          : page([
+              [0, 21_000],
+              [2, 30_000],
+            ]),
+      ]);
+
+      expect(await cumulativeGasOf(mockReceipt(1, 0, 51_000))).to.equal(hex(21_000));
+      expect(await cacheService.get(cacheKey, 'test')).to.not.exist;
+
+      expect(await cumulativeGasOf(mockReceipt(2, 30_000, 51_000))).to.equal(hex(51_000));
+      expect(await cumulativeGasOf(mockReceipt(1, 0, 51_000))).to.equal(hex(21_000));
+
+      expect(walkRequests()).to.deep.equal([firstPage, firstPage]);
+      expect(await cacheService.get(cacheKey, 'test')).to.deep.equal([
+        [0, 21_000],
+        [2, 51_000],
+      ]);
+    });
+
+    it("walks without caching when the block's gas is unknown", async function () {
+      restMock.onGet(firstPage).reply(
+        200,
+        page([
+          [0, 21_000],
+          [2, 30_000],
+        ]),
+      );
+
+      expect(await cumulativeGasOf(mockReceipt(2, 30_000, null))).to.equal(hex(51_000));
+      expect(await cacheService.get(cacheKey, 'test')).to.not.exist;
+      expect(await cumulativeGasOf(mockReceipt(1, 0, null))).to.equal(hex(21_000));
+
+      expect(walkRequests()).to.deep.equal([firstPage, firstPage]);
+    });
+
+    it('finds the total of sparse transaction indexes that arrive out of order', async function () {
+      restMock.onGet(firstPage).reply(
+        200,
+        page([
+          [22, 20_000],
+          [4, 0],
+          [15, 0],
+          [9, 30_000],
+        ]),
+      );
+
+      expect(await cumulativeGasOf(mockReceipt(15, 0, 50_000))).to.equal(hex(30_000));
+      expect(await cumulativeGasOf(mockReceipt(22, 20_000, 50_000))).to.equal(hex(50_000));
+      expect(await cumulativeGasOf(mockReceipt(9, 30_000, 50_000))).to.equal(hex(30_000));
+      expect(await cumulativeGasOf(mockReceipt(4, 0, 50_000))).to.equal('0x0');
+
+      expect(walkRequests()).to.deep.equal([firstPage]);
+      expect(await cacheService.get(cacheKey, 'test')).to.deep.equal([
+        [9, 30_000],
+        [22, 50_000],
+      ]);
+    });
+
+    it('walks again for a waiting receipt when the receipt that started the walk is abandoned', async function () {
+      const getCumulativeGasUsed = sandbox.spy(transactionService, 'getCumulativeGasUsed');
+      const controller = new AbortController();
+      const abandonedDetails = new RequestDetails({
+        requestId: 'abandonedReceipt',
+        ipAddress: '0.0.0.0',
+        abortSignal: controller.signal,
+      });
+      let firstPageRequests = 0;
+      restMock.onGet(firstPage).reply(async () => {
+        if (++firstPageRequests === 1) {
+          await waitUntil(() => getCumulativeGasUsed.callCount === 2);
+          controller.abort(requestAbortReason('client disconnected'));
+        }
+        return [
+          200,
+          page(
+            [
+              [0, 21_000],
+              [2, 30_000],
+            ],
+            pageAfter(1),
+          ),
+        ];
+      });
+      restMock.onGet(pageAfter(1)).reply(200, page([[3, 50_000]]));
+
+      const abandoned = cumulativeGasOf(mockReceipt(2, 30_000, 101_000), abandonedDetails).catch(
+        (error: unknown) => error,
+      );
+      await waitUntil(() => getCumulativeGasUsed.callCount === 1);
+      const waiting = cumulativeGasOf(mockReceipt(3, 50_000, 101_000));
+
+      expect(await abandoned).to.have.property('name', 'AbortError');
+      expect(await waiting).to.equal(hex(101_000));
+      expect(walkRequests()).to.deep.equal([firstPage, firstPage, pageAfter(1)]);
+    });
+
+    it('fails every waiting receipt when the walk fails, and walks again for the next one', async function () {
+      const getCumulativeGasUsed = sandbox.spy(transactionService, 'getCumulativeGasUsed');
+      let firstPageRequests = 0;
+      restMock.onGet(firstPage).reply(async () => {
+        if (++firstPageRequests === 1) {
+          await waitUntil(() => getCumulativeGasUsed.callCount === 2);
+          return [500, { _status: { messages: [{ message: 'Internal Server Error' }] } }];
+        }
+        return [
+          200,
+          page([
+            [0, 21_000],
+            [2, 30_000],
+          ]),
+        ];
+      });
+
+      const errors = await Promise.all([
+        cumulativeGasOf(mockReceipt(1, 0, 51_000)).catch((error: unknown) => error),
+        cumulativeGasOf(mockReceipt(2, 30_000, 51_000)).catch((error: unknown) => error),
+      ]);
+
+      expect(errors[0]).to.be.an('error');
+      expect(errors[1]).to.equal(errors[0]);
+
+      expect(await cumulativeGasOf(mockReceipt(2, 30_000, 51_000))).to.equal(hex(51_000));
+      expect(walkRequests()).to.deep.equal([firstPage, firstPage]);
+    });
   });
 });

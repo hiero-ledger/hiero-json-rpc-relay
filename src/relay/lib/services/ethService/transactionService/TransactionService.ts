@@ -30,7 +30,6 @@ import { Log, type Transaction } from '../../../model';
 import { Precheck } from '../../../precheck';
 import type {
   IAccountBalance,
-  IContractResultsParams,
   IExchangeRate,
   ITransactionReceipt,
   LockAcquisitionResult,
@@ -39,7 +38,7 @@ import type {
   RequestDetails,
   TypedEvents,
 } from '../../../types';
-import { isRequestAbortedError } from '../../../utils/requestAbort';
+import { isRequestAborted, isRequestAbortedError } from '../../../utils/requestAbort';
 import type HAPIService from '../../hapiService/hapiService';
 import type {
   IAccountService,
@@ -50,7 +49,15 @@ import type {
 } from '../../index';
 import type { ITransactionService } from './ITransactionService';
 
+/** A transaction's running gas total within its block, kept only for transactions that used gas. */
+type CumulativeGas = [transactionIndex: number, cumulativeGasUsed: number];
+
 export class TransactionService implements ITransactionService {
+  /**
+   * Block walks running in this pod, by block number, so parallel receipts of a block wait for one walk.
+   */
+  private readonly cumulativeGasWalks = new Map<number, Promise<CumulativeGas[]>>();
+
   /**
    * The cache service used for caching responses.
    * @private
@@ -747,20 +754,7 @@ export class TransactionService implements ITransactionService {
       this.common.isContractDeployment(receiptResponse, requestDetails),
     ]);
 
-    let cumulativeGasUsed = 0;
-    if (receiptResponse.transaction_index != null && receiptResponse.transaction_index > 0) {
-      const params: IContractResultsParams = {
-        blockNumber: receiptResponse.block_number ?? undefined,
-      };
-
-      const blockContractResults = await this.mirrorNodeClient.getContractResults(requestDetails, params);
-
-      if (Array.isArray(blockContractResults)) {
-        cumulativeGasUsed = this.sumCumulativeGasUsed(blockContractResults, receiptResponse.transaction_index);
-      }
-    } else {
-      cumulativeGasUsed = receiptResponse.gas_used ?? 0;
-    }
+    const cumulativeGasUsed = await this.getCumulativeGasUsed(receiptResponse, requestDetails);
 
     return TransactionReceiptFactory.createRegularReceipt({
       effectiveGas,
@@ -839,21 +833,114 @@ export class TransactionService implements ITransactionService {
   }
 
   /**
-   * Sums the gas used by every transaction of a block up to and including the given index, which is what a
-   * receipt reports as `cumulativeGasUsed`.
-   *
-   * @param blockContractResults The contract results of the block
-   * @param transactionIndex The index of the transaction whose receipt is being built
-   * @returns {number} The gas used by the block up to and including that transaction
+   * Returns the gas used by the block up to and including the receipt's transaction, which the Mirror Node doesn't
+   * store, walking the block only when the receipt's own record can't answer.
    */
-  private sumCumulativeGasUsed(blockContractResults: MirrorNodeContractResult[], transactionIndex: number): number {
-    return blockContractResults.reduce(
-      (total, result) =>
-        result.transaction_index != null && result.transaction_index <= transactionIndex
-          ? total + (result.gas_used ?? 0)
-          : total,
-      0,
-    );
+  private async getCumulativeGasUsed(
+    receiptResponse: MirrorNodeContractResultDetails,
+    requestDetails: RequestDetails,
+  ): Promise<number> {
+    const {
+      transaction_index: transactionIndex,
+      block_number: blockNumber,
+      gas_used: gasUsed,
+      block_gas_used: blockGasUsed,
+    } = receiptResponse;
+
+    // The block's first transaction adds only its own gas.
+    if (transactionIndex == null || transactionIndex === 0 || blockNumber == null) {
+      return gasUsed ?? 0;
+    }
+
+    // No transaction in the block used gas.
+    if (blockGasUsed === 0) {
+      return 0;
+    }
+
+    // This transaction used all of the block's gas, so the ones before it used none.
+    if (gasUsed != null && gasUsed === blockGasUsed) {
+      return gasUsed;
+    }
+
+    // Parallel receipts of the block wait for the walk already running in this pod.
+    let walk = this.cumulativeGasWalks.get(blockNumber);
+    if (!walk) {
+      walk = this.loadBlockCumulativeGas(blockNumber, blockGasUsed, requestDetails).finally(() =>
+        this.cumulativeGasWalks.delete(blockNumber),
+      );
+      this.cumulativeGasWalks.set(blockNumber, walk);
+    }
+
+    let totals: CumulativeGas[];
+    try {
+      totals = await walk;
+    } catch (error) {
+      // The shared walk stopped because the request that started it was abandoned, not this one, so walk again.
+      if (isRequestAbortedError(error) && !isRequestAborted(requestDetails)) {
+        return this.getCumulativeGasUsed(receiptResponse, requestDetails);
+      }
+      throw error;
+    }
+
+    // Transactions that used no gas have no entry, so take the last total at or before this index.
+    let cumulativeGasUsed = 0;
+    for (const [index, total] of totals) {
+      if (index > transactionIndex) {
+        break;
+      }
+      cumulativeGasUsed = total;
+    }
+    return cumulativeGasUsed;
+  }
+
+  /**
+   * Reads a block's running gas totals from the cache, or walks the block to build them and caches them only when they
+   * add up to the block's gas, since a lagging Mirror Node replica can return part of a block.
+   */
+  private async loadBlockCumulativeGas(
+    blockNumber: number,
+    blockGasUsed: number | null,
+    requestDetails: RequestDetails,
+  ): Promise<CumulativeGas[]> {
+    const cacheKey = `${constants.CACHE_KEY.CUMULATIVE_GAS}_${blockNumber}`;
+    const callingMethod = this.loadBlockCumulativeGas.name;
+
+    const cached = await this.cacheService.get<CumulativeGas[]>(cacheKey, callingMethod);
+    if (cached) {
+      return cached;
+    }
+
+    const gasByIndex: [number, number][] = [];
+    await this.mirrorNodeClient.getContractResults(requestDetails, { blockNumber }, undefined, {
+      discardPages: true,
+      onPage: (results) => {
+        for (const { transaction_index: index, gas_used: gasUsed } of results) {
+          if (index != null && gasUsed) {
+            gasByIndex.push([index, gasUsed]);
+          }
+        }
+      },
+    });
+
+    let walkedGas = 0;
+    const totals: CumulativeGas[] = [];
+    for (const [index, gasUsed] of gasByIndex.sort(([a], [b]) => a - b)) {
+      walkedGas += gasUsed;
+      totals.push([index, walkedGas]);
+    }
+
+    if (walkedGas === blockGasUsed) {
+      await this.cacheService.set(cacheKey, totals, callingMethod);
+    } else {
+      this.logger.debug(
+        `Not caching the cumulative gas of block %s: its contract results add up to %s gas, but the block used %s`,
+        blockNumber,
+        walkedGas,
+        blockGasUsed,
+      );
+    }
+
+    return totals;
   }
 
   /**

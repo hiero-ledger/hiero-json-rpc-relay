@@ -1495,6 +1495,29 @@ describe('MirrorNodeClient', async function () {
     expect(secondResult.access_list).to.equal(null);
   });
 
+  it('`getContractResults` passes the pagination options on', async () => {
+    const secondResult = { ...detailedContractResult, transaction_index: 2 };
+    mock.onGet(`contracts/results?block.number=17&limit=100&order=asc&hbar=false`).reply(
+      200,
+      JSON.stringify({
+        results: [detailedContractResult],
+        links: { next: '/api/v1/contracts/results?block.number=17&limit=100&order=asc&timestamp=gt:1.1&hbar=false' },
+      }),
+    );
+    mock
+      .onGet(`contracts/results?block.number=17&limit=100&order=asc&timestamp=gt:1.1&hbar=false`)
+      .reply(200, JSON.stringify({ results: [secondResult], links: { next: null } }));
+    const seenIndexes: (number | null)[] = [];
+
+    const result = await mirrorNodeInstance.getContractResults(requestDetails, { blockNumber: 17 }, undefined, {
+      discardPages: true,
+      onPage: (results) => seenIndexes.push(...results.map((contractResult) => contractResult.transaction_index)),
+    });
+
+    expect(result).to.deep.equal([]);
+    expect(seenIndexes).to.deep.equal([detailedContractResult.transaction_index, 2]);
+  });
+
   it('`getLatestContractResultForBlock` returns the most recent contract result for a block', async () => {
     const block = {
       timestamp: { from: '1651560386.060890949', to: '1651560389.060890949' },

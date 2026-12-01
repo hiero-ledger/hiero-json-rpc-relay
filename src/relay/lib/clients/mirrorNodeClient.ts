@@ -91,6 +91,8 @@ interface IPaginationOptions<T> {
   onPage?: (items: T[]) => void;
   /** Upper bound, in bytes, of a single page body; a larger page is stopped while it downloads. */
   maxPageBytes?: number;
+  /** Hands pages only to `onPage` instead of collecting them, so each page can be freed once handled. */
+  discardPages?: boolean;
 }
 
 /**
@@ -1126,7 +1128,9 @@ export class MirrorNodeClient {
 
     if (result && result[resultProperty]) {
       options?.onPage?.(result[resultProperty]);
-      results = results.concat(result[resultProperty]);
+      if (!options?.discardPages) {
+        results = results.concat(result[resultProperty]);
+      }
     }
 
     if (page === pageMax) {
@@ -1659,6 +1663,7 @@ export class MirrorNodeClient {
     requestDetails: RequestDetails,
     contractResultsParams?: IContractResultsParams,
     limitOrderParams?: ILimitOrderParams,
+    paginationOptions?: IPaginationOptions<MirrorNodeContractResult>,
   ): Promise<MirrorNodeContractResult[]> {
     const queryParamObject = {};
     this.setContractResultsParams(queryParamObject, contractResultsParams);
@@ -1672,6 +1677,7 @@ export class MirrorNodeClient {
       [],
       1,
       MirrorNodeClient.mirrorNodeContractResultsPageMax,
+      paginationOptions,
     );
   }
 
