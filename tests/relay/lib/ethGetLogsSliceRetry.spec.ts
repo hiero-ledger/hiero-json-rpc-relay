@@ -130,6 +130,7 @@ describe('eth_getLogs retry of a failed timestamp slice', function () {
       { name: 'a 500 response', failOnce: () => restMock.onGet(FAILING_SLICE_REGEX).replyOnce(...serverError()) },
       { name: 'a 502 response', failOnce: () => restMock.onGet(FAILING_SLICE_REGEX).replyOnce(502) },
       { name: 'a 503 response', failOnce: () => restMock.onGet(FAILING_SLICE_REGEX).replyOnce(503) },
+      { name: 'a 429 response', failOnce: () => restMock.onGet(FAILING_SLICE_REGEX).replyOnce(429) },
       { name: 'a timeout', failOnce: () => restMock.onGet(FAILING_SLICE_REGEX).timeoutOnce() },
       { name: 'a network error', failOnce: () => restMock.onGet(FAILING_SLICE_REGEX).networkErrorOnce() },
     ];
@@ -233,19 +234,17 @@ describe('eth_getLogs retry of a failed timestamp slice', function () {
   });
 
   describe('errors that are not retried', () => {
-    for (const status of [400, 429]) {
-      it(`returns the error of a ${status} response without fetching the slice again`, async () => {
-        restMock.onGet(FAILING_SLICE_REGEX).replyOnce(status);
-        restMock.onGet(LOGS_REGEX).reply(oneNewLog);
+    it('returns the error of a 400 response without fetching the slice again', async () => {
+      restMock.onGet(FAILING_SLICE_REGEX).replyOnce(400);
+      restMock.onGet(LOGS_REGEX).reply(oneNewLog);
 
-        const error = await errorOf(fetchLogs());
+      const error = await errorOf(fetchLogs());
 
-        expect(error).to.be.instanceOf(MirrorNodeClientError);
-        expect((error as MirrorNodeClientError).statusCode).to.equal(status);
-        expect(sliceRequests(FAILING_SLICE)).to.equal(1);
-        expect(wholeRangeRequests()).to.equal(0);
-      });
-    }
+      expect(error).to.be.instanceOf(MirrorNodeClientError);
+      expect((error as MirrorNodeClientError).statusCode).to.equal(400);
+      expect(sliceRequests(FAILING_SLICE)).to.equal(1);
+      expect(wholeRangeRequests()).to.equal(0);
+    });
 
     it('does not fetch the slice again after its immature records ran out of attempts', async () => {
       const immatureAttempts = 2;

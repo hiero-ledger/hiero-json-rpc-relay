@@ -2571,7 +2571,7 @@ export class MirrorNodeClient {
 
   /**
    * Fetches a timestamp slice, and fetches it once more when the first attempt fails with a Mirror Node timeout,
-   * network error or 5xx response and the sliced fetch still has retries left.
+   * network error, 5xx or 429 response and the sliced fetch still has retries left.
    *
    * The bytes the failed attempt charged to the size limits are released before the retry, so the same logs are
    * never counted twice.
@@ -2637,14 +2637,21 @@ export class MirrorNodeClient {
   }
 
   /**
-   * Reports whether a failed slice is worth fetching again: a Mirror Node timeout, network error or 5xx response.
-   * A 4xx response would only be answered the same way again.
+   * Reports whether a failed slice is worth fetching again: a Mirror Node timeout, network error, 5xx or 429
+   * response. Any other 4xx response would only be answered the same way again.
    *
    * @param error - The value thrown while fetching the slice.
-   * @returns `true` for a Mirror Node error with a status of 500 or above, which network errors are mapped to as well.
+   * @returns `true` for a Mirror Node error with a status of 429, or of 500 or above, which network errors are
+   *   mapped to as well.
    */
   private static isRetryableSliceError(error: unknown): boolean {
-    return error instanceof MirrorNodeClientError && error.statusCode >= 500;
+    if (!(error instanceof MirrorNodeClientError)) {
+      return false;
+    }
+
+    const isRateLimited = error.statusCode === MirrorNodeClientError.statusCodes.TOO_MANY_REQUESTS;
+
+    return isRateLimited || error.statusCode >= 500;
   }
 
   /**
