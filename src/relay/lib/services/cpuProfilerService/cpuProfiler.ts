@@ -40,6 +40,8 @@ export class CpuProfiler {
   private readonly windowMs = ConfigService.get('CPU_PROFILER_WINDOW_MS');
   private readonly samplingIntervalUs = ConfigService.get('CPU_PROFILER_SAMPLING_INTERVAL_US');
   private readonly topN = ConfigService.get('CPU_PROFILER_TOP_N');
+  private readonly cooldownMs = ConfigService.get('CPU_PROFILER_COOLDOWN_MS');
+  private readonly cooldownBypassFactor = ConfigService.get('CPU_PROFILER_COOLDOWN_BYPASS_FACTOR');
 
   private isStarted = false;
   private tickTimer?: NodeJS.Timeout;
@@ -49,7 +51,10 @@ export class CpuProfiler {
   private windowStartedAt = 0;
   private windowLagMaxMs = 0;
 
-  /** Windows that ended with a stall and wait for their profile, by profile title. */
+  /** When the last window that was logged ended, and its lag max. Undefined until a window is logged. */
+  private lastLogged?: { at: number; lagMaxMs: number };
+
+  /** Windows that ended with a stall that is to be logged and wait for their profile, by profile title. */
   private readonly stalledWindows = new Map<string, StalledWindow>();
 
   constructor(private readonly logger: Logger) {
@@ -126,8 +131,9 @@ export class CpuProfiler {
     const lagMaxMs = Math.round(this.windowLagMaxMs);
     const windowMs = Math.round(now - this.windowStartedAt);
 
-    if (lagMaxMs > this.lagThresholdMs) {
+    if (this.isWindowLogged(lagMaxMs, now)) {
       this.stalledWindows.set(endedWindowTitle, { lagMaxMs, windowMs });
+      this.lastLogged = { at: now, lagMaxMs };
     }
 
     // The next profile starts before this one ends, so that a profile is always running.
@@ -136,7 +142,27 @@ export class CpuProfiler {
     console.profileEnd(endedWindowTitle);
   }
 
-  /** Logs the profile of a window that ended with a stall. Any other profile is discarded. */
+  /**
+   * Decides whether a window that just ended is logged: its lag max is above the threshold, and either the cooldown
+   * since the last logged window has passed or this stall is much larger than that one.
+   */
+  private isWindowLogged(lagMaxMs: number, now: number): boolean {
+    if (lagMaxMs <= this.lagThresholdMs) {
+      return false;
+    }
+
+    const isInCooldown = this.lastLogged !== undefined && now - this.lastLogged.at < this.cooldownMs;
+    if (!this.lastLogged || !isInCooldown) {
+      return true;
+    }
+
+    const isBypassOn = this.cooldownBypassFactor > 0;
+    const isMuchLargerStall = lagMaxMs >= this.cooldownBypassFactor * this.lastLogged.lagMaxMs;
+
+    return isBypassOn && isMuchLargerStall;
+  }
+
+  /** Logs the profile of a window that was chosen for logging when it ended. Any other profile is discarded. */
   private onProfileFinished(message: InspectorNotification<Profiler.ConsoleProfileFinishedEventDataType>): void {
     const { title, profile } = message.params;
     const stalledWindow = title === undefined ? undefined : this.stalledWindows.get(title);

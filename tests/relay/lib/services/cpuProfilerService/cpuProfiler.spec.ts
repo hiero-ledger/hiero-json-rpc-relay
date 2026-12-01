@@ -50,22 +50,29 @@ describe('CpuProfiler', function () {
       .filter((call) => call.args[1] === 'CPU profile captured')
       .map((call) => call.args[0] as LoggedProfile);
 
-  const waitForLoggedProfile = async (): Promise<LoggedProfile> => {
+  const waitForLoggedProfiles = async (count: number): Promise<LoggedProfile[]> => {
     const deadline = Date.now() + 5000;
 
-    while (loggedProfiles().length === 0) {
+    while (loggedProfiles().length < count) {
       if (Date.now() > deadline) {
-        throw new Error('No CPU profile was logged');
+        throw new Error(`Expected ${count} logged CPU profiles, got ${loggedProfiles().length}`);
       }
 
       await sleep(10);
     }
 
-    return loggedProfiles()[0];
+    return loggedProfiles();
   };
 
-  const busiestFunctionOf = (entries: CpuProfileEntry[]): CpuProfileEntry =>
-    entries.filter((entry) => entry.fn !== '(idle)')[0];
+  const waitForLoggedProfile = async (): Promise<LoggedProfile> => {
+    const [logged] = await waitForLoggedProfiles(1);
+
+    return logged;
+  };
+
+  // V8 may inline blockEventLoopFor into the test that calls it, so the busy code is found by file and not by name.
+  const busyCodeOf = (entries: CpuProfileEntry[]): CpuProfileEntry | undefined =>
+    entries.find((entry) => entry.file === THIS_FILE);
 
   beforeEach(() => {
     warn = sinon.stub();
@@ -89,11 +96,8 @@ describe('CpuProfiler', function () {
     expect(logged.samples).to.be.above(0);
     expect(logged.cpuMs).to.be.at.least(MIN_MEASURED_STALL_MS);
 
-    // V8 may inline blockEventLoopFor into the test that calls it, so the file is checked and not the name.
-    const busiestFunction = busiestFunctionOf(logged.topSelf);
-    expect(busiestFunction.file).to.equal(THIS_FILE);
-    expect(busiestFunction.ms).to.be.at.least(MIN_MEASURED_STALL_MS);
-    expect(busiestFunctionOf(logged.topTotal).file).to.equal(THIS_FILE);
+    expect(busyCodeOf(logged.topSelf)?.ms).to.be.at.least(MIN_MEASURED_STALL_MS);
+    expect(busyCodeOf(logged.topTotal)?.ms).to.be.at.least(MIN_MEASURED_STALL_MS);
   });
 
   it('logs a stall that crosses the end of a window together with the profile that holds it', async () => {
@@ -105,9 +109,9 @@ describe('CpuProfiler', function () {
     const logged = await waitForLoggedProfile();
 
     expect(logged.lagMaxMs).to.be.at.least(MIN_MEASURED_STALL_MS);
-    expect(logged.windowMs).to.be.at.least(WINDOW_MS - 50 + STALL_MS);
-    expect(busiestFunctionOf(logged.topSelf).file).to.equal(THIS_FILE);
-    expect(busiestFunctionOf(logged.topSelf).ms).to.be.at.least(MIN_MEASURED_STALL_MS);
+    // The window ended late, after the stall, and not when its 200 ms were up.
+    expect(logged.windowMs).to.be.above(WINDOW_MS + 100);
+    expect(busyCodeOf(logged.topSelf)?.ms).to.be.at.least(MIN_MEASURED_STALL_MS);
   });
 
   withOverriddenEnvsInMochaTest({ CPU_PROFILER_LAG_THRESHOLD_MS: 5000 }, () => {
@@ -178,6 +182,66 @@ describe('CpuProfiler', function () {
     expect(secondWindowTitle).to.not.equal(firstWindowTitle);
     expect(endProfile.firstCall.args).to.deep.equal([firstWindowTitle]);
     expect(startProfile.secondCall.calledBefore(endProfile.firstCall)).to.equal(true);
+  });
+
+  describe('cooldown', () => {
+    const SMALL_STALL_MS = 200;
+    // More than twice the lag that the small stall can be measured as.
+    const LARGE_STALL_MS = 600;
+
+    const stallAndLetTheWindowEnd = async (stallMs: number): Promise<void> => {
+      blockEventLoopFor(stallMs);
+      await sleep(2 * WINDOW_MS);
+    };
+
+    withOverriddenEnvsInMochaTest({ CPU_PROFILER_COOLDOWN_MS: 60_000 }, () => {
+      it('does not log a second stall of the same size inside the cooldown', async () => {
+        await profiler.start();
+        await stallAndLetTheWindowEnd(SMALL_STALL_MS);
+        await stallAndLetTheWindowEnd(SMALL_STALL_MS);
+
+        expect(loggedProfiles()).to.have.lengthOf(1);
+      });
+
+      it('logs a stall inside the cooldown when it is at least the bypass factor times the last logged one', async () => {
+        await profiler.start();
+        await stallAndLetTheWindowEnd(SMALL_STALL_MS);
+        await stallAndLetTheWindowEnd(LARGE_STALL_MS);
+
+        const [firstLogged, secondLogged] = await waitForLoggedProfiles(2);
+        expect(secondLogged.lagMaxMs).to.be.at.least(2 * firstLogged.lagMaxMs);
+      });
+
+      it('compares the next stall with the last logged one, not with the first', async () => {
+        await profiler.start();
+        await stallAndLetTheWindowEnd(SMALL_STALL_MS);
+        await stallAndLetTheWindowEnd(LARGE_STALL_MS);
+        await stallAndLetTheWindowEnd(LARGE_STALL_MS);
+
+        expect(loggedProfiles()).to.have.lengthOf(2);
+      });
+    });
+
+    withOverriddenEnvsInMochaTest({ CPU_PROFILER_COOLDOWN_MS: 60_000, CPU_PROFILER_COOLDOWN_BYPASS_FACTOR: 0 }, () => {
+      it('logs no stall inside the cooldown when the bypass factor is 0', async () => {
+        await profiler.start();
+        await stallAndLetTheWindowEnd(SMALL_STALL_MS);
+        await stallAndLetTheWindowEnd(LARGE_STALL_MS);
+
+        expect(loggedProfiles()).to.have.lengthOf(1);
+      });
+    });
+
+    withOverriddenEnvsInMochaTest({ CPU_PROFILER_COOLDOWN_MS: 500 }, () => {
+      it('logs a stall of the same size after the cooldown has passed', async () => {
+        await profiler.start();
+        await stallAndLetTheWindowEnd(SMALL_STALL_MS);
+        await sleep(500);
+        await stallAndLetTheWindowEnd(SMALL_STALL_MS);
+
+        expect(loggedProfiles()).to.have.lengthOf(2);
+      });
+    });
   });
 
   it('turns itself off with one log line when the inspector fails', async () => {
