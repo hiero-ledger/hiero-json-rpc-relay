@@ -18,6 +18,22 @@ const APP_ROOT = path.resolve(__dirname, '../../../../..');
 /** Start of the title of each window's profile, to tell the profiler's own profiles from any other. */
 const PROFILE_TITLE_PREFIX = 'relay-cpu-profiler-';
 
+/**
+ * The inspector session of this thread. It is never disconnected: a disconnect turns off V8's profiler for the whole
+ * thread, and with it the code coverage collection of a process that runs under a coverage tool.
+ */
+let inspectorSession: Session | undefined;
+
+function getInspectorSession(): Session {
+  if (!inspectorSession) {
+    const session = new Session();
+    session.connect();
+    inspectorSession = session;
+  }
+
+  return inspectorSession;
+}
+
 /** What is known about a window when it ends, before its profile arrives. */
 interface StalledWindow {
   lagMaxMs: number;
@@ -35,7 +51,6 @@ interface StalledWindow {
  * the current one ends. Starting a profile while none is running blocks the thread for tens of milliseconds.
  */
 export class CpuProfiler {
-  private readonly session = new Session();
   private readonly lagThresholdMs = ConfigService.get('CPU_PROFILER_LAG_THRESHOLD_MS');
   private readonly windowMs = ConfigService.get('CPU_PROFILER_WINDOW_MS');
   private readonly samplingIntervalUs = ConfigService.get('CPU_PROFILER_SAMPLING_INTERVAL_US');
@@ -43,6 +58,7 @@ export class CpuProfiler {
   private readonly cooldownMs = ConfigService.get('CPU_PROFILER_COOLDOWN_MS');
   private readonly cooldownBypassFactor = ConfigService.get('CPU_PROFILER_COOLDOWN_BYPASS_FACTOR');
 
+  private session?: Session;
   private isStarted = false;
   private tickTimer?: NodeJS.Timeout;
   private lastTickAt = 0;
@@ -57,9 +73,7 @@ export class CpuProfiler {
   /** Windows that ended with a stall that is to be logged and wait for their profile, by profile title. */
   private readonly stalledWindows = new Map<string, StalledWindow>();
 
-  constructor(private readonly logger: Logger) {
-    this.session.on('Profiler.consoleProfileFinished', (message) => this.onProfileFinished(message));
-  }
+  constructor(private readonly logger: Logger) {}
 
   /**
    * Starts a profiler of the current thread when `CPU_PROFILER_ENABLED` is on.
@@ -87,17 +101,17 @@ export class CpuProfiler {
     this.isStarted = true;
 
     try {
-      this.session.connect();
-      await this.post('Profiler.enable');
-      await this.post('Profiler.setSamplingInterval', { interval: this.samplingIntervalUs });
+      this.session = getInspectorSession();
+      await this.post(this.session, 'Profiler.enable');
+      await this.post(this.session, 'Profiler.setSamplingInterval', { interval: this.samplingIntervalUs });
     } catch (error) {
       this.logger.warn('CPU profiler turned off: %s', (error as Error).message);
       this.isStarted = false;
-      this.session.disconnect();
 
       return;
     }
 
+    this.session.on('Profiler.consoleProfileFinished', this.onProfileFinished);
     this.openWindow();
 
     this.lastTickAt = performance.now();
@@ -114,10 +128,10 @@ export class CpuProfiler {
     this.isStarted = false;
     clearInterval(this.tickTimer);
     this.stalledWindows.clear();
+    this.session?.off('Profiler.consoleProfileFinished', this.onProfileFinished);
 
     // eslint-disable-next-line no-console -- console.profile controls the CPU profile, it does not log
     console.profileEnd(this.getWindowTitle());
-    this.session.disconnect();
   }
 
   private onTick(): void {
@@ -180,7 +194,9 @@ export class CpuProfiler {
   }
 
   /** Logs the profile of a window that was chosen for logging when it ended. Any other profile is discarded. */
-  private onProfileFinished(message: InspectorNotification<Profiler.ConsoleProfileFinishedEventDataType>): void {
+  private readonly onProfileFinished = (
+    message: InspectorNotification<Profiler.ConsoleProfileFinishedEventDataType>,
+  ): void => {
     const { title, profile } = message.params;
     const stalledWindow = title === undefined ? undefined : this.stalledWindows.get(title);
 
@@ -192,16 +208,16 @@ export class CpuProfiler {
 
     const summary = summarizeCpuProfile(profile, this.topN, APP_ROOT);
     this.logger.warn({ ...stalledWindow, ...summary }, 'CPU profile captured');
-  }
+  };
 
   private getWindowTitle(): string {
     return `${PROFILE_TITLE_PREFIX}${this.windowNumber}`;
   }
 
   /** Sends a command to the inspector of the current thread. */
-  private post(method: string, params?: object): Promise<void> {
+  private post(session: Session, method: string, params?: object): Promise<void> {
     return new Promise((resolve, reject) => {
-      this.session.post(method, params, (error) => {
+      session.post(method, params, (error) => {
         if (error) {
           reject(error);
         } else {

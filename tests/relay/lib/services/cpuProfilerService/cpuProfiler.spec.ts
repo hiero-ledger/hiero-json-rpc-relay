@@ -70,9 +70,13 @@ describe('CpuProfiler', function () {
     return logged;
   };
 
-  // V8 may inline blockEventLoopFor into the test that calls it, so the busy code is found by file and not by name.
+  // V8 may inline blockEventLoopFor into the test that calls it, at any point of the loop. So the busy code is found
+  // by file and not by name, and its self time is the sum over every function of this file.
   const busyCodeOf = (entries: CpuProfileEntry[]): CpuProfileEntry | undefined =>
     entries.find((entry) => entry.file === THIS_FILE);
+
+  const busySelfMsOf = (entries: CpuProfileEntry[]): number =>
+    entries.filter((entry) => entry.file === THIS_FILE).reduce((sum, entry) => sum + entry.ms, 0);
 
   beforeEach(() => {
     warn = sinon.stub();
@@ -96,7 +100,7 @@ describe('CpuProfiler', function () {
     expect(logged.samples).to.be.above(0);
     expect(logged.cpuMs).to.be.at.least(MIN_MEASURED_STALL_MS);
 
-    expect(busyCodeOf(logged.topSelf)?.ms).to.be.at.least(MIN_MEASURED_STALL_MS);
+    expect(busySelfMsOf(logged.topSelf)).to.be.at.least(MIN_MEASURED_STALL_MS);
     expect(busyCodeOf(logged.topTotal)?.ms).to.be.at.least(MIN_MEASURED_STALL_MS);
   });
 
@@ -111,7 +115,7 @@ describe('CpuProfiler', function () {
     expect(logged.lagMaxMs).to.be.at.least(MIN_MEASURED_STALL_MS);
     // The window ended late, after the stall, and not when its 200 ms were up.
     expect(logged.windowMs).to.be.above(WINDOW_MS + 100);
-    expect(busyCodeOf(logged.topSelf)?.ms).to.be.at.least(MIN_MEASURED_STALL_MS);
+    expect(busySelfMsOf(logged.topSelf)).to.be.at.least(MIN_MEASURED_STALL_MS);
   });
 
   withOverriddenEnvsInMochaTest({ CPU_PROFILER_LAG_THRESHOLD_MS: 5000 }, () => {
@@ -156,6 +160,15 @@ describe('CpuProfiler', function () {
 
       expect(loggedProfiles()).to.deep.equal([]);
     });
+  });
+
+  it('does not disconnect the inspector session, as that would turn off code coverage collection', async () => {
+    const disconnect = sinon.spy(Session.prototype, 'disconnect');
+
+    await profiler.start();
+    profiler.stop();
+
+    expect(disconnect.called).to.equal(false);
   });
 
   it('does nothing when it is started a second time', async () => {
@@ -249,13 +262,13 @@ describe('CpuProfiler', function () {
 
     withOverriddenEnvsInMochaTest({ CPU_PROFILER_ENABLED: false }, () => {
       it('creates no profiler when the setting is off', async () => {
-        const connect = sinon.spy(Session.prototype, 'connect');
+        const post = sinon.spy(Session.prototype, 'post');
         const startProfile = sinon.spy(console, 'profile');
 
         const started = await CpuProfiler.startIfEnabled(logger);
 
         expect(started).to.equal(undefined);
-        expect(connect.called).to.equal(false);
+        expect(post.called).to.equal(false);
         expect(startProfile.called).to.equal(false);
       });
     });
