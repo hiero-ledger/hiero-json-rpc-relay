@@ -244,6 +244,36 @@ describe('CpuProfiler', function () {
     });
   });
 
+  describe('startIfEnabled', () => {
+    const logger = { warn: sinon.stub() } as unknown as Logger;
+
+    withOverriddenEnvsInMochaTest({ CPU_PROFILER_ENABLED: false }, () => {
+      it('creates no profiler when the setting is off', async () => {
+        const connect = sinon.spy(Session.prototype, 'connect');
+        const startProfile = sinon.spy(console, 'profile');
+
+        const started = await CpuProfiler.startIfEnabled(logger);
+
+        expect(started).to.equal(undefined);
+        expect(connect.called).to.equal(false);
+        expect(startProfile.called).to.equal(false);
+      });
+    });
+
+    withOverriddenEnvsInMochaTest({ CPU_PROFILER_ENABLED: true }, () => {
+      it('returns a running profiler when the setting is on', async () => {
+        const startProfile = sinon.spy(console, 'profile');
+
+        const started = await CpuProfiler.startIfEnabled(logger);
+        // Stopped by afterEach.
+        profiler = started as CpuProfiler;
+
+        expect(started).to.be.instanceOf(CpuProfiler);
+        expect(startProfile.calledOnce).to.equal(true);
+      });
+    });
+  });
+
   it('turns itself off with one log line when the inspector fails', async () => {
     sinon.stub(Session.prototype, 'post').callsFake((...args: unknown[]) => {
       const callback = args[args.length - 1] as (error: Error | null) => void;

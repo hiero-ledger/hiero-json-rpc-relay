@@ -61,6 +61,23 @@ export class CpuProfiler {
     this.session.on('Profiler.consoleProfileFinished', (message) => this.onProfileFinished(message));
   }
 
+  /**
+   * Starts a profiler of the current thread when `CPU_PROFILER_ENABLED` is on.
+   *
+   * @param logger - Logger for the profile lines.
+   * @returns The running profiler, or undefined when the setting is off.
+   */
+  public static async startIfEnabled(logger: Logger): Promise<CpuProfiler | undefined> {
+    if (!ConfigService.get('CPU_PROFILER_ENABLED')) {
+      return undefined;
+    }
+
+    const profiler = new CpuProfiler(logger);
+    await profiler.start();
+
+    return profiler;
+  }
+
   /** Starts profiling. Does nothing when already started. Never throws: a failure is logged and nothing runs. */
   public async start(): Promise<void> {
     if (this.isStarted) {

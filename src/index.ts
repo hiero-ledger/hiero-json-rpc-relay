@@ -8,6 +8,7 @@ import { Relay } from './relay';
 import { RedisClientManager } from './relay/lib/clients/redisClientManager';
 import constants from './relay/lib/constants';
 import { RegistryFactory } from './relay/lib/factories/registryFactory';
+import { CpuProfiler } from './relay/lib/services/cpuProfilerService/cpuProfiler';
 import { setServerTimeout } from './server/koaJsonRpc/lib/utils';
 import { initializeServer } from './server/server';
 import { initializeWsServer } from './ws-server/webSocketServer';
@@ -36,6 +37,8 @@ async function main(): Promise<void> {
     const redisClient = RedisClientManager.isRedisEnabled() ? await RedisClientManager.getClient(logger) : undefined;
 
     collectDefaultMetrics({ register, prefix: 'rpc_relay_' });
+
+    const cpuProfiler = await CpuProfiler.startIfEnabled(logger.child({ module: 'cpu-profiler' }));
 
     const servers: Array<{ stop(): Promise<void> }> = [];
 
@@ -83,6 +86,7 @@ async function main(): Promise<void> {
     // Graceful shutdown
     const shutdown: () => Promise<never> = async (): Promise<never> => {
       logger.info('Shutting down...');
+      cpuProfiler?.stop();
       await Promise.all(servers.map((s) => s.stop()));
       // eslint-disable-next-line n/no-process-exit
       process.exit(0);
