@@ -360,6 +360,16 @@ describe('ValidationService tests', async function () {
           ['*.example.com'],
         ],
       },
+      {
+        key: 'CPU_PROFILER_WINDOW_MS',
+        accept: [1000, 30_000],
+        reject: [999, 0, -1, NaN],
+      },
+      {
+        key: 'CPU_PROFILER_SAMPLING_INTERVAL_US',
+        accept: [1, 10_000],
+        reject: [0, -1, NaN],
+      },
     ];
 
     CASES.forEach(({ key, accept, reject, envs = {} }) => {
@@ -399,6 +409,10 @@ describe('ValidationService tests', async function () {
           'Configuration error: REAL_IP_ADDRESS_MODE=TRUSTED_PROXIES requires TRUSTED_PROXY_IPS to list at least one proxy IP.',
         );
       });
+    });
+
+    it('should ship the CPU profiler turned off', () => {
+      expect(GlobalConfig.ENTRIES.CPU_PROFILER_ENABLED.defaultValue).to.equal(false);
     });
 
     it('should cover every entry that declares a validation', async () => {

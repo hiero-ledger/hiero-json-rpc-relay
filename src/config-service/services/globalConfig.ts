@@ -181,6 +181,43 @@ const _CONFIG = {
       );
     },
   },
+  CPU_PROFILER_COOLDOWN_BYPASS_FACTOR: {
+    type: 'number',
+    required: false,
+    defaultValue: 2,
+  },
+  CPU_PROFILER_COOLDOWN_MS: {
+    type: 'number',
+    required: false,
+    defaultValue: 60000,
+  },
+  CPU_PROFILER_ENABLED: {
+    type: 'boolean',
+    required: false,
+    defaultValue: false,
+  },
+  CPU_PROFILER_LAG_THRESHOLD_MS: {
+    type: 'number',
+    required: false,
+    defaultValue: 3000,
+  },
+  CPU_PROFILER_SAMPLING_INTERVAL_US: {
+    type: 'number',
+    required: false,
+    defaultValue: 10000,
+    validation: (value: number) => value >= 1 || 'CPU_PROFILER_SAMPLING_INTERVAL_US must be 1 or greater.',
+  },
+  CPU_PROFILER_TOP_N: {
+    type: 'number',
+    required: false,
+    defaultValue: 30,
+  },
+  CPU_PROFILER_WINDOW_MS: {
+    type: 'number',
+    required: false,
+    defaultValue: 30000,
+    validation: (value: number) => value >= 1000 || 'CPU_PROFILER_WINDOW_MS must be 1000 or greater.',
+  },
   DEBUG_API_ENABLED: {
     type: 'boolean',
     required: false,
