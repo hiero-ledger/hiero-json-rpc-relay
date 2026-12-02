@@ -7,7 +7,7 @@ import { type Logger } from 'pino';
 import { ConfigService } from '../../../../../config-service/services';
 import { numberTo0x, parseNumericEnvVar, prepend0x, trimPrecedingZeros } from '../../../../formatters';
 import { Utils } from '../../../../utils';
-import { type ILogsSizeLimits, isSyntheticContractRecord, type MirrorNodeClient } from '../../../clients';
+import { type ILogsSizeLimits, isSyntheticContractRecord, MirrorNodeClient } from '../../../clients';
 import type { ICacheClient } from '../../../clients/cache/ICacheClient';
 import constants from '../../../constants';
 import { JsonRpcError, predefined } from '../../../errors/JsonRpcError';
@@ -617,6 +617,8 @@ export class CommonService implements ICommonService {
     // Dedupe case-insensitively so a repeated address is fetched from the Mirror Node once, and so identical
     // logs are not returned twice in the flattened response.
     const addresses = dedupeAddresses(address);
+    // One limiter for all addresses, so the call as a whole stays within MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY.
+    const callLimiter = MirrorNodeClient.createLogsCallLimiter();
     const logPromises = addresses.map(async (addr) => {
       throwIfRequestAborted(requestDetails);
       return this.mirrorNodeClient.getContractResultsLogsByAddress(
@@ -626,6 +628,7 @@ export class CommonService implements ICommonService {
         params,
         undefined,
         limits,
+        callLimiter,
       );
     });
 

@@ -3650,6 +3650,122 @@ describe('MirrorNodeClient', async function () {
         },
       );
 
+      describe('per-call cap (MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY)', () => {
+        withOverriddenEnvsInMochaTest(
+          {
+            MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: 4,
+            MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY: 2,
+            WORKERS_POOL_ENABLED: false,
+          },
+          () => {
+            it('should cap the slices of one call across all of its addresses', async () => {
+              const held = holdLogRequests();
+              const callLimiter = MirrorNodeClient.createLogsCallLimiter();
+              const fetchAddress = (): Promise<MirrorNodeContractLog[]> =>
+                mirrorNodeInstance.getContractResultsLogsByAddress(
+                  random20BytesAddress(),
+                  requestDetails,
+                  4,
+                  range,
+                  undefined,
+                  undefined,
+                  callLimiter,
+                );
+
+              const call = Promise.all([fetchAddress(), fetchAddress(), fetchAddress()]);
+              await waitUntil(() => held.inFlight() === 2 && callLimiter.queuedCount === 3);
+              // the call stays within its own cap, so it leaves the rest of the shared limit unused
+              expect(logsLimiter().activeCount).to.equal(2);
+              expect(logsLimiter().queuedCount).to.equal(0);
+
+              held.open();
+              expect((await call).map((logs) => logs.length)).to.deep.equal([4, 4, 4]);
+              expect(held.peak()).to.equal(2);
+            });
+
+            it('should cap the sequential fetches of one call across all of its addresses', async () => {
+              const held = holdLogRequests();
+              const callLimiter = MirrorNodeClient.createLogsCallLimiter();
+              const addresses = Array.from({ length: 5 }, () => random20BytesAddress());
+
+              const call = Promise.all(
+                addresses.map((address) =>
+                  mirrorNodeInstance.getContractResultsLogsByAddress(
+                    address,
+                    requestDetails,
+                    1,
+                    range,
+                    undefined,
+                    undefined,
+                    callLimiter,
+                  ),
+                ),
+              );
+              await waitUntil(() => held.inFlight() === 2 && callLimiter.queuedCount === 3);
+
+              held.open();
+              expect(await call).to.have.length(5);
+              expect(held.peak()).to.equal(2);
+              expect(mock.history.get.length).to.equal(5);
+            });
+
+            it('should let another call start while a large call is still running', async () => {
+              const held = holdLogRequests();
+              const largeCallLimiter = MirrorNodeClient.createLogsCallLimiter();
+              const largeCall = Promise.all(
+                Array.from({ length: 3 }, () =>
+                  mirrorNodeInstance.getContractResultsLogsByAddress(
+                    random20BytesAddress(),
+                    requestDetails,
+                    4,
+                    range,
+                    undefined,
+                    undefined,
+                    largeCallLimiter,
+                  ),
+                ),
+              );
+              await waitUntil(() => held.inFlight() === 2);
+
+              const otherCall = mirrorNodeInstance.getContractResultsLogsWithRetry(requestDetails, 4, range);
+              // without a per-call cap, the large call's 12 slices would hold all 4 permits and queue ahead of these
+              await waitUntil(() => held.inFlight() === 4);
+              expect(logsLimiter().queuedCount).to.equal(0);
+
+              held.open();
+              expect(await otherCall).to.have.length(4);
+              expect((await largeCall).map((logs) => logs.length)).to.deep.equal([4, 4, 4]);
+            });
+
+            it('should stop the other slices and release their permits when a slice fails', async () => {
+              const callLimiter = MirrorNodeClient.createLogsCallLimiter();
+              let count = 0;
+              mock.onGet(/results\/logs.*/).reply(() => {
+                const i = count++;
+                return i === 1
+                  ? [400, JSON.stringify({ _status: { messages: [{ message: 'boom' }] } })]
+                  : [200, JSON.stringify({ logs: [createMockLog(`1707944548.${i}00000000`, i, `0xabc${i}`)] })];
+              });
+
+              // the failed slicing falls back to sequential fetching, so the call still completes
+              const logs = await mirrorNodeInstance.getContractResultsLogsByAddress(
+                random20BytesAddress(),
+                requestDetails,
+                4,
+                range,
+                undefined,
+                undefined,
+                callLimiter,
+              );
+
+              expect(logs).to.have.length(1);
+              expect(callLimiter.activeCount).to.equal(0);
+              expect(callLimiter.queuedCount).to.equal(0);
+            });
+          },
+        );
+      });
+
       describe('logsRequestLimit', () => {
         withOverriddenEnvsInMochaTest(
           { MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: 100, WORKERS_POOL_ENABLED: false },
