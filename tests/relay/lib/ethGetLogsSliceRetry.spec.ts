@@ -234,17 +234,19 @@ describe('eth_getLogs retry of a failed timestamp slice', function () {
   });
 
   describe('errors that are not retried', () => {
-    it('returns the error of a 400 response without fetching the slice again', async () => {
-      restMock.onGet(FAILING_SLICE_REGEX).replyOnce(400);
-      restMock.onGet(LOGS_REGEX).reply(oneNewLog);
+    for (const status of [400, 501]) {
+      it(`returns the error of a ${status} response without fetching the slice again`, async () => {
+        restMock.onGet(FAILING_SLICE_REGEX).replyOnce(status);
+        restMock.onGet(LOGS_REGEX).reply(oneNewLog);
 
-      const error = await errorOf(fetchLogs());
+        const error = await errorOf(fetchLogs());
 
-      expect(error).to.be.instanceOf(MirrorNodeClientError);
-      expect((error as MirrorNodeClientError).statusCode).to.equal(400);
-      expect(sliceRequests(FAILING_SLICE)).to.equal(1);
-      expect(wholeRangeRequests()).to.equal(0);
-    });
+        expect(error).to.be.instanceOf(MirrorNodeClientError);
+        expect((error as MirrorNodeClientError).statusCode).to.equal(status);
+        expect(sliceRequests(FAILING_SLICE)).to.equal(1);
+        expect(wholeRangeRequests()).to.equal(0);
+      });
+    }
 
     it('does not fetch the slice again after its immature records ran out of attempts', async () => {
       const immatureAttempts = 2;

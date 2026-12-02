@@ -2638,14 +2638,14 @@ export class MirrorNodeClient {
 
   /**
    * Reports whether a failed slice is worth fetching again: a Mirror Node timeout, network error, 5xx or 429
-   * response. Any other 4xx response would only be answered the same way again.
+   * response. Any other 4xx response, and a 501, would only be answered the same way again.
    *
    * @param error - The value thrown while fetching the slice.
-   * @returns `true` for a Mirror Node error with a status of 429, or of 500 or above, which network errors are
-   *   mapped to as well.
+   * @returns `true` for a Mirror Node error with a status of 429, or of 500 or above except 501, which network
+   *   errors are mapped to as well.
    */
   private static isRetryableSliceError(error: unknown): boolean {
-    if (!(error instanceof MirrorNodeClientError)) {
+    if (!(error instanceof MirrorNodeClientError) || error.isNotSupported()) {
       return false;
     }
 
