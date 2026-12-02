@@ -704,6 +704,20 @@ describe('MirrorNodeClient', async function () {
     expect(result!.result).to.eq(mockResult.result);
   });
 
+  it('`post` writes a bigint in the body as an exact JSON number', async () => {
+    mock.onPost('contracts/call').reply(200, JSON.stringify({ result: '0x' }));
+    mock.resetHistory();
+
+    await mirrorNodeInstance.post(
+      'contracts/call',
+      { balance: constants.INT64_MAX, nested: [{ nonce: BigInt(1) }], to: '0x1' },
+      'contracts/call',
+      requestDetails,
+    );
+
+    expect(mock.history.post[0].data).to.equal('{"balance":9223372036854775807,"nested":[{"nonce":1}],"to":"0x1"}');
+  });
+
   it('call to non-existing REST route returns 404', async () => {
     try {
       expect(await mirrorNodeInstance.get('non-existing-route', 'non-existing-route', requestDetails)).to.throw;
@@ -1493,6 +1507,29 @@ describe('MirrorNodeClient', async function () {
     expect(secondResult.r).to.equal(null);
     expect(secondResult.type).to.equal(null);
     expect(secondResult.access_list).to.equal(null);
+  });
+
+  it('`getContractResults` passes the pagination options on', async () => {
+    const secondResult = { ...detailedContractResult, transaction_index: 2 };
+    mock.onGet(`contracts/results?block.number=17&limit=100&order=asc&hbar=false`).reply(
+      200,
+      JSON.stringify({
+        results: [detailedContractResult],
+        links: { next: '/api/v1/contracts/results?block.number=17&limit=100&order=asc&timestamp=gt:1.1&hbar=false' },
+      }),
+    );
+    mock
+      .onGet(`contracts/results?block.number=17&limit=100&order=asc&timestamp=gt:1.1&hbar=false`)
+      .reply(200, JSON.stringify({ results: [secondResult], links: { next: null } }));
+    const seenIndexes: (number | null)[] = [];
+
+    const result = await mirrorNodeInstance.getContractResults(requestDetails, { blockNumber: 17 }, undefined, {
+      discardPages: true,
+      onPage: (results) => seenIndexes.push(...results.map((contractResult) => contractResult.transaction_index)),
+    });
+
+    expect(result).to.deep.equal([]);
+    expect(seenIndexes).to.deep.equal([detailedContractResult.transaction_index, 2]);
   });
 
   it('`getLatestContractResultForBlock` returns the most recent contract result for a block', async () => {
@@ -2904,7 +2941,7 @@ describe('MirrorNodeClient', async function () {
       pre: [
         {
           address: '0x305a8e76ac38fc088132fb780b2171950ff023f7',
-          balance: '0x3e8',
+          balance: 1000,
           code: '0x6080604052',
           nonce: 1,
           storage: {
@@ -2914,7 +2951,7 @@ describe('MirrorNodeClient', async function () {
         },
         {
           address: '0x00000000000000000000000000000000000003f6',
-          balance: '0x2540be400',
+          balance: 100,
           code: '0x',
           nonce: 7,
           storage: {},
@@ -2950,9 +2987,18 @@ describe('MirrorNodeClient', async function () {
       });
     });
 
+    it('should keep a balance above 2^53 exact', async () => {
+      const body = `{"pre":[{"address":"0x00000000000000000000000000000000000003f6","balance":4999999999999999999,"code":null,"nonce":0,"storage":{}}]}`;
+      mock.onGet(prestatePath).reply(200, body);
+
+      const result = await mirrorNodeInstance.getContractResultPrestate(transactionHash, requestDetails);
+
+      expect(result!.pre[0].balance.toString()).to.equal('4999999999999999999');
+    });
+
     it('should request the diff with diff=true', async () => {
       const path = `contracts/results/${transactionHash}/prestate?code=true&storage=true&diff=true`;
-      const post = [{ address: mockPrestate.pre[0].address, balance: '0x1', code: null, nonce: null, storage: null }];
+      const post = [{ address: mockPrestate.pre[0].address, balance: 1, code: null, nonce: null, storage: null }];
       mock.onGet(path).reply(200, JSON.stringify({ ...mockPrestate, post }));
 
       const result = await mirrorNodeInstance.getContractResultPrestate(transactionHash, requestDetails, {
@@ -3747,24 +3793,53 @@ describe('MirrorNodeClient', async function () {
                   : [200, JSON.stringify({ logs: [createMockLog(`1707944548.${i}00000000`, i, `0xabc${i}`)] })];
               });
 
-              // the failed slicing falls back to sequential fetching, so the call still completes
-              const logs = await mirrorNodeInstance.getContractResultsLogsByAddress(
-                random20BytesAddress(),
-                requestDetails,
-                4,
-                range,
-                undefined,
-                undefined,
-                callLimiter,
-              );
+              // a 400 is not retried and does not fall back to sequential fetching, so the call fails
+              await expect(
+                mirrorNodeInstance.getContractResultsLogsByAddress(
+                  random20BytesAddress(),
+                  requestDetails,
+                  4,
+                  range,
+                  undefined,
+                  undefined,
+                  callLimiter,
+                ),
+              ).to.be.rejectedWith(/boom/);
 
-              expect(logs).to.have.length(1);
+              // the slices after the failed one are never started
+              expect(mock.history.get.length).to.be.lessThan(4);
               expect(callLimiter.activeCount).to.equal(0);
               expect(callLimiter.queuedCount).to.equal(0);
             });
           },
         );
       });
+
+      withOverriddenEnvsInMochaTest(
+        {
+          MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: 0,
+          MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY: 30,
+          WORKERS_POOL_ENABLED: false,
+        },
+        () => {
+          it('should not hold back any log request when the limit is disabled', async () => {
+            const held = holdLogRequests();
+
+            const calls = Promise.all([
+              mirrorNodeInstance.getContractResultsLogsWithRetry(requestDetails, 4, range),
+              mirrorNodeInstance.getContractResultsLogsByAddress(random20BytesAddress(), requestDetails, 4, range),
+              mirrorNodeInstance.getContractResultsLogsByAddress(random20BytesAddress(), requestDetails, 4, range),
+            ]);
+
+            await waitUntil(() => held.inFlight() === 12);
+            expect(logsLimiter().activeCount).to.equal(0);
+            expect(logsLimiter().queuedCount).to.equal(0);
+
+            held.open();
+            expect((await calls).map((logs) => logs.length)).to.deep.equal([4, 4, 4]);
+          });
+        },
+      );
 
       describe('logsRequestLimit', () => {
         withOverriddenEnvsInMochaTest(
@@ -3790,6 +3865,16 @@ describe('MirrorNodeClient', async function () {
           () => {
             it('should leave every thread at least one permit', () => {
               expect(MirrorNodeClient.logsRequestLimit()).to.equal(1);
+            });
+          },
+        );
+
+        withOverriddenEnvsInMochaTest(
+          { MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: 0, WORKERS_POOL_ENABLED: true, WORKERS_POOL_MAX_THREADS: 4 },
+          () => {
+            it('should report the limit as disabled on every thread when it is 0', () => {
+              expect(MirrorNodeClient.logsRequestLimit()).to.equal(0);
+              expect(MirrorNodeClient.isLogsRequestLimitEnabled()).to.be.false;
             });
           },
         );

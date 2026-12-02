@@ -572,10 +572,11 @@ const _CONFIG = {
   MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: {
     type: 'number',
     required: false,
-    defaultValue: 100,
+    // 0 disables the limit while it is being tested
+    defaultValue: 0,
     validation: (value: number) =>
-      (Number.isInteger(value) && value >= 1) ||
-      'MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS must be an integer of 1 or greater.',
+      (Number.isInteger(value) && value >= 0) ||
+      'MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS must be an integer of 0 (disabled) or greater.',
   },
   MIRROR_NODE_MAX_REDIRECTS: {
     type: 'number',
@@ -643,6 +644,14 @@ const _CONFIG = {
     defaultValue: 100,
     validation: (value: number) =>
       value >= 1 || 'MIRROR_NODE_TIMESTAMP_SLICING_MAX_LOGS_PER_SLICE must be 1 or greater.',
+  },
+  MIRROR_NODE_TIMESTAMP_SLICING_MAX_RETRIES: {
+    type: 'number',
+    required: false,
+    defaultValue: 3,
+    validation: (value: number) =>
+      (Number.isInteger(value) && value >= 0) ||
+      'MIRROR_NODE_TIMESTAMP_SLICING_MAX_RETRIES must be an integer of 0 or greater.',
   },
   MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY: {
     type: 'number',

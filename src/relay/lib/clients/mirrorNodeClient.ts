@@ -67,7 +67,12 @@ import type {
   QueryParamValue,
 } from '../types/mirrorNode';
 import { ConcurrencyLimiter, type ReleasePermit } from '../utils/concurrencyLimiter';
-import { getRequestAbortSignal, isRequestAborted, throwIfRequestAborted } from '../utils/requestAbort';
+import {
+  getRequestAbortSignal,
+  isRequestAborted,
+  throwIfRequestAborted,
+  waitUnlessAborted,
+} from '../utils/requestAbort';
 import { estimateLogsResponseSize, ResponseSizeBudget } from '../utils/responseSizeBudget';
 import constants from './../constants';
 import type { ICacheClient } from './cache/ICacheClient';
@@ -76,7 +81,14 @@ import type { IOpcodesResponse } from './models/IOpcodesResponse';
 import type { IPrestateResponse } from './models/IPrestateResponse';
 type REQUEST_METHODS = 'GET' | 'POST';
 type MirrorCounterName =
-  'requests' | 'retries' | 'timeouts' | 'timeoutRetries' | 'blockRangeCacheWrites' | 'blockCacheHits';
+  | 'requests'
+  | 'retries'
+  | 'timeouts'
+  | 'timeoutRetries'
+  | 'logSliceFailures'
+  | 'logSequentialFallbacks'
+  | 'blockRangeCacheWrites'
+  | 'blockCacheHits';
 
 /**
  * A block as stored in the per-block cache. `_src` is set only on entries written by
@@ -92,6 +104,8 @@ interface IPaginationOptions<T> {
   onPage?: (items: T[]) => void;
   /** Upper bound, in bytes, of a single page body; a larger page is stopped while it downloads. */
   maxPageBytes?: number;
+  /** Hands pages only to `onPage` instead of collecting them, so each page can be freed once handled. */
+  discardPages?: boolean;
 }
 
 /**
@@ -239,15 +253,27 @@ export class MirrorNodeClient {
   }
 
   /**
+   * Reports whether the log request limit is enabled. `MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS` of 0, the
+   * default while the limit is being tested, disables both the process-wide limit and the per-call cap shared
+   * by the addresses of a call, which restores the previous per-address `MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY`.
+   *
+   * @returns `true` when `MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS` is greater than 0.
+   */
+  static isLogsRequestLimitEnabled(): boolean {
+    return ConfigService.get('MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS') > 0;
+  }
+
+  /**
    * Returns this thread's share of `MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS`. With the worker pool enabled, the
    * main thread and each worker thread hold their own client and HTTP agents, so the limit is split evenly
    * between them to keep the process total within it.
    *
-   * @returns The maximum number of log requests this thread may have in flight, at least 1.
+   * @returns The maximum number of log requests this thread may have in flight, at least 1, or 0 when the limit
+   *   is disabled.
    */
   static logsRequestLimit(): number {
     const limit = ConfigService.get('MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS');
-    if (!ConfigService.get('WORKERS_POOL_ENABLED')) {
+    if (limit === 0 || !ConfigService.get('WORKERS_POOL_ENABLED')) {
       return limit;
     }
     const threads = ConfigService.get('WORKERS_POOL_MAX_THREADS') + 1;
@@ -564,6 +590,8 @@ export class MirrorNodeClient {
       retries: metricsFactory.counter(METRICS.mirrorNode.retries),
       timeouts: metricsFactory.counter(METRICS.mirrorNode.timeouts),
       timeoutRetries: metricsFactory.counter(METRICS.mirrorNode.timeoutRetries),
+      logSliceFailures: metricsFactory.counter(METRICS.mirrorNode.logSliceFailures),
+      logSequentialFallbacks: metricsFactory.counter(METRICS.mirrorNode.logSequentialFallbacks),
       blockRangeCacheWrites: metricsFactory.counter(METRICS.mirrorNode.blockRangeCacheWrites),
       blockCacheHits: metricsFactory.counter(METRICS.mirrorNode.blockCacheHits),
     };
@@ -693,8 +721,9 @@ export class MirrorNodeClient {
   }
 
   /**
-   * Sends a Mirror Node request. Requests to the log endpoints first wait for a permit of the thread-wide
-   * {@link MirrorNodeClient.logsRequestLimiter}, and hold it until their response, retries included, is handled.
+   * Sends a Mirror Node request. When the log request limit is enabled, requests to the log endpoints first wait
+   * for a permit of the thread-wide {@link MirrorNodeClient.logsRequestLimiter}, and hold it until their response,
+   * retries included, is handled.
    */
   private async request<T>(
     path: string,
@@ -705,7 +734,7 @@ export class MirrorNodeClient {
     retries?: number,
     maxContentLength?: number,
   ): Promise<T | null> {
-    if (!MirrorNodeClient.LOGS_PATH_LABELS.has(pathLabel)) {
+    if (!MirrorNodeClient.LOGS_PATH_LABELS.has(pathLabel) || !MirrorNodeClient.isLogsRequestLimitEnabled()) {
       return this.sendRequest<T>(path, pathLabel, method, requestDetails, data, retries, maxContentLength);
     }
 
@@ -805,24 +834,23 @@ export class MirrorNodeClient {
 
       let response: AxiosResponse<T>;
       if (method === MirrorNodeClient.HTTP_GET) {
+        // JavaScript supports integers only up to 53 bits. When a number exceeding this limit
+        // is converted to a JS Number type, precision is lost due to rounding.
+        // To prevent this, `transformResponse` is used to intercept
+        // and process the response before Axios’s default JSON.parse conversion.
+        axiosRequestConfig.transformResponse = MirrorNodeClient.timedTransforms(
+          (data: unknown): unknown => this.parseResponseBody(data, pathLabel),
+          onParsed,
+        );
+
         if (MirrorNodeClient.WEB3_GET_PATH_LABELS.has(pathLabel)) {
-          axiosRequestConfig.transformResponse = MirrorNodeClient.timedTransforms(
-            this.web3Client.defaults.transformResponse,
-            onParsed,
-          );
           response = await this.web3Client.get<T>(path, axiosRequestConfig);
         } else {
-          // JavaScript supports integers only up to 53 bits. When a number exceeding this limit
-          // is converted to a JS Number type, precision is lost due to rounding.
-          // To prevent this, `transformResponse` is used to intercept
-          // and process the response before Axios’s default JSON.parse conversion.
-          axiosRequestConfig.transformResponse = MirrorNodeClient.timedTransforms(
-            (data: unknown): unknown => this.parseResponseBody(data, pathLabel),
-            onParsed,
-          );
           response = await this.restClient.get<T>(path, axiosRequestConfig);
         }
       } else {
+        // JSON.stringify throws on bigint; json-bigint writes it as an exact JSON number.
+        axiosRequestConfig['transformRequest'] = [(body: unknown): string => JSONBigInt.stringify(body)];
         axiosRequestConfig.transformResponse = MirrorNodeClient.timedTransforms(
           this.web3Client.defaults.transformResponse,
           onParsed,
@@ -1058,11 +1086,12 @@ export class MirrorNodeClient {
   }
 
   /**
-   * Increments one of the mirror request, retry, timeout or block cache counters, via the parent thread when called
-   * from a worker.
+   * Increments one of the mirror request, retry, timeout, log slice failure, log sequential fallback or block cache
+   * counters, via the parent thread when called from a worker.
    *
    * @param counter - Which counter to increment.
-   * @param label - Value of the counter's single label: the mirrored request path, or the block cache hit source.
+   * @param label - Value of the counter's single label: the mirrored request path, the outcome of a failed log slice,
+   *   the reason for a sequential fallback, or the block cache hit source.
    * @param amount - How much to increment by; defaults to 1.
    */
   public incrementMirrorCounter(counter: MirrorCounterName, label: string, amount: number = 1): void {
@@ -1219,7 +1248,9 @@ export class MirrorNodeClient {
 
     if (result && result[resultProperty]) {
       options?.onPage?.(result[resultProperty]);
-      results = results.concat(result[resultProperty]);
+      if (!options?.discardPages) {
+        results = results.concat(result[resultProperty]);
+      }
     }
 
     if (page === pageMax) {
@@ -1752,6 +1783,7 @@ export class MirrorNodeClient {
     requestDetails: RequestDetails,
     contractResultsParams?: IContractResultsParams,
     limitOrderParams?: ILimitOrderParams,
+    paginationOptions?: IPaginationOptions<MirrorNodeContractResult>,
   ): Promise<MirrorNodeContractResult[]> {
     const queryParamObject = {};
     this.setContractResultsParams(queryParamObject, contractResultsParams);
@@ -1765,6 +1797,7 @@ export class MirrorNodeClient {
       [],
       1,
       MirrorNodeClient.mirrorNodeContractResultsPageMax,
+      paginationOptions,
     );
   }
 
@@ -2075,7 +2108,8 @@ export class MirrorNodeClient {
    * Shared by both generic and address-specific log retrieval methods to eliminate duplication.
    *
    * Attempts timestamp slicing when sliceCount > 1 and timestamp range is provided.
-   * Falls back to sequential pagination on recoverable errors or when slicing is not applicable.
+   * Falls back to sequential pagination when slicing is not applicable, the range cannot be split, or a slice
+   * reached its page cap. Any other error from the slices is thrown to the caller.
    *
    * @param apiEndpoint - API endpoint to use for log retrieval
    * @param pathLabel - Template path for error handling categorization
@@ -2118,33 +2152,29 @@ export class MirrorNodeClient {
           slicesLimits,
         );
       } catch (error) {
-        // Determine if error is recoverable (should fallback to sequential) vs fatal (should propagate).
-        // Recoverable errors: timestamp format issues, API errors during slicing (slicing is optional optimization).
-        // Fatal errors: immature records (indicates data consistency issue that won't be fixed by sequential).
+        // The range could not be split: no request was sent yet, so nothing is fetched twice.
         const isTimestampError =
           error instanceof Error &&
           (error.message.startsWith('Invalid timestamp range') || error.message.startsWith('Invalid Hedera timestamp'));
-        const isApiError = error instanceof MirrorNodeClientError;
-        const isImmatureRecordsError =
-          error !== null &&
-          typeof error === 'object' &&
-          'code' in error &&
-          (error as { code: number }).code === predefined.DEPENDENT_SERVICE_IMMATURE_RECORDS.code;
 
-        // Immature records should propagate - sequential won't resolve data maturity issues.
-        // Size errors too: a sequential retry would only download the same oversized logs again.
-        if (isImmatureRecordsError || MirrorNodeClient.isLogsSizeError(error, limits)) {
+        // A slice had more pages than a slice may have; the sequential fetch has a higher page cap.
+        const isSlicePageCapError = error instanceof JsonRpcError && error.code === predefined.PAGINATION_MAX(0).code;
+
+        const isSizeLimitError = MirrorNodeClient.isLogsSizeError(error, limits);
+        const isFetchedSequentially = (isTimestampError || isSlicePageCapError) && !isSizeLimitError;
+
+        // Any other error goes to the caller: fetching the whole range again would only repeat the load.
+        if (!isFetchedSequentially) {
           throw error;
         }
 
-        // Log recoverable errors and fallback to sequential
-        if (isTimestampError || isApiError) {
-          this.logger.warn(
-            'Timestamp slicing failed (%s), falling back to sequential: %s',
-            isTimestampError ? 'configuration error' : 'API error',
-            error instanceof Error ? error.message : String(error),
-          );
-        }
+        this.logger.warn(
+          'Timestamp slicing failed (%s), falling back to sequential: %s',
+          isTimestampError ? 'configuration error' : 'slice page cap reached',
+          (error as Error).message,
+        );
+
+        this.incrementMirrorCounter('logSequentialFallbacks', isTimestampError ? 'invalid_range' : 'slice_page_cap');
 
         slicesLimits?.budget.release(slicesLimits.budget.usedBytes);
       }
@@ -2626,7 +2656,7 @@ export class MirrorNodeClient {
    * @returns Mature contract logs results for the slice
    * @throws DEPENDENT_SERVICE_IMMATURE_RECORDS if immature records persist after all attempts
    */
-  private async fetchLogSliceWithRetry(
+  private async fetchLogSliceWithImmatureRetry(
     apiEndpoint: string,
     pathLabel: string,
     requestDetails: RequestDetails,
@@ -2663,6 +2693,91 @@ export class MirrorNodeClient {
   }
 
   /**
+   * Fetches a timestamp slice, and fetches it once more when the first attempt fails with a Mirror Node timeout,
+   * network error, 5xx or 429 response and the sliced fetch still has retries left.
+   *
+   * The bytes the failed attempt charged to the size limits are released before the retry, so the same logs are
+   * never counted twice.
+   *
+   * @param fetchSlice - Fetches the slice from its first page, charging the given size limits
+   * @param sliceRetries - Retries left for the sliced fetch, shared by all of its slices
+   * @param requestDetails - Request details of the sliced fetch, aborted once the fetch is stopped
+   * @param limits - Optional size limits of the `eth_getLogs` call the logs are fetched for
+   * @returns Mature contract logs results for the slice
+   * @throws The error of the first attempt when it is not retried, or else the error of the retry
+   */
+  private async fetchLogSliceWithErrorRetry(
+    fetchSlice: (attemptLimits?: ILogsSizeLimits) => Promise<MirrorNodeContractLog[]>,
+    sliceRetries: { remaining: number },
+    requestDetails: RequestDetails,
+    limits?: ILogsSizeLimits,
+  ): Promise<MirrorNodeContractLog[]> {
+    const firstAttemptLimits: ILogsSizeLimits | undefined = limits && {
+      ...limits,
+      budget: limits.budget.createChild(),
+    };
+
+    try {
+      return await fetchSlice(firstAttemptLimits);
+    } catch (error) {
+      const isRetryableFailure =
+        MirrorNodeClient.isRetryableSliceError(error) &&
+        !MirrorNodeClient.isLogsSizeError(error, limits) &&
+        !isRequestAborted(requestDetails);
+
+      if (!isRetryableFailure) {
+        throw error;
+      }
+
+      if (sliceRetries.remaining === 0) {
+        this.incrementMirrorCounter('logSliceFailures', 'not_retried_limit_reached');
+        throw error;
+      }
+
+      sliceRetries.remaining--;
+      firstAttemptLimits?.budget.release(firstAttemptLimits.budget.usedBytes);
+
+      const retryDelay = this.getMirrorNodeRetryDelay();
+      this.logger.debug('Timestamp slice failed, retrying after %sms: %s', retryDelay, (error as Error).message);
+
+      await waitUnlessAborted(retryDelay, getRequestAbortSignal(requestDetails));
+      throwIfRequestAborted(requestDetails);
+
+      try {
+        const logs = await fetchSlice(limits);
+        this.incrementMirrorCounter('logSliceFailures', 'retry_succeeded');
+
+        return logs;
+      } catch (retryError) {
+        // a retry that was stopped with the rest of the fetch did not fail
+        if (!isRequestAborted(requestDetails)) {
+          this.incrementMirrorCounter('logSliceFailures', 'retry_failed');
+        }
+
+        throw retryError;
+      }
+    }
+  }
+
+  /**
+   * Reports whether a failed slice is worth fetching again: a Mirror Node timeout, network error, 5xx or 429
+   * response. Any other 4xx response, and a 501, would only be answered the same way again.
+   *
+   * @param error - The value thrown while fetching the slice.
+   * @returns `true` for a Mirror Node error with a status of 429, or of 500 or above except 501, which network
+   *   errors are mapped to as well.
+   */
+  private static isRetryableSliceError(error: unknown): boolean {
+    if (!(error instanceof MirrorNodeClientError) || error.isNotSupported()) {
+      return false;
+    }
+
+    const isRateLimited = error.statusCode === MirrorNodeClientError.statusCodes.TOO_MANY_REQUESTS;
+
+    return isRateLimited || error.statusCode >= 500;
+  }
+
+  /**
    * Executes timestamp slices with bounded concurrency for parallel log retrieval.
    * Every slice waits for a permit of the retrieval's limiter before it starts and holds it until it is done, so the
    * retrieval runs at most `MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY` slices at once across all of its addresses.
@@ -2691,6 +2806,7 @@ export class MirrorNodeClient {
     limits: ILogsSizeLimits | undefined,
   ): Promise<MirrorNodeContractLog[]> {
     const maxAttempts = this.getMirrorNodeRequestRetryCount();
+    const sliceRetries = { remaining: ConfigService.get('MIRROR_NODE_TIMESTAMP_SLICING_MAX_RETRIES') };
     const sliceResults: MirrorNodeContractLog[][] = [];
     const activeRequestsPool = new Set<Promise<void>>();
 
@@ -2729,16 +2845,24 @@ export class MirrorNodeClient {
       sliceResults.push([]); // Pre-allocate slot for ordered results
 
       // Start fetch request for the particular slice
+      const fetchSlice = (attemptLimits?: ILogsSizeLimits): Promise<MirrorNodeContractLog[]> =>
+        this.fetchLogSliceWithImmatureRetry(
+          apiEndpoint,
+          pathLabel,
+          slicesRequestDetails,
+          slice,
+          maxAttempts,
+          contractLogsResultsParams,
+          limitOrderParams,
+          attemptLimits,
+        );
+
       const activeRequest = (async (): Promise<void> => {
         try {
-          sliceResults[sliceIndex] = await this.fetchLogSliceWithRetry(
-            apiEndpoint,
-            pathLabel,
+          sliceResults[sliceIndex] = await this.fetchLogSliceWithErrorRetry(
+            fetchSlice,
+            sliceRetries,
             slicesRequestDetails,
-            slice,
-            maxAttempts,
-            contractLogsResultsParams,
-            limitOrderParams,
             limits,
           );
         } finally {

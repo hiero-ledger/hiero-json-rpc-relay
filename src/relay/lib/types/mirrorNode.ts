@@ -78,9 +78,9 @@ export interface IStorageEntry {
  */
 export interface IStateOverride {
   address: string;
-  balance?: string;
+  balance?: bigint;
   code?: string;
-  nonce?: string;
+  nonce?: bigint;
   state?: IStorageEntry[];
   state_diff?: IStorageEntry[];
 }
@@ -370,8 +370,8 @@ export interface MirrorNodeContractResult extends MirrorNodeContractResultBase {
   failed_initcode: string | null;
   /** The access list for EIP-2930 transactions. MirrorNode v0.156+ returns this as an array of objects. */
   access_list: { address: string; storage_keys: string[] }[] | null;
-  /** The total gas used in the block. */
-  block_gas_used: number;
+  /** The total gas used in the block, or null when the Mirror Node doesn't know it. */
+  block_gas_used: number | null;
   /** The chain ID of the network. */
   chain_id: string | null;
   /** The gas price used for the transaction. */

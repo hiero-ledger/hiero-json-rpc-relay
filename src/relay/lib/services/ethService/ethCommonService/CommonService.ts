@@ -618,7 +618,10 @@ export class CommonService implements ICommonService {
     // logs are not returned twice in the flattened response.
     const addresses = dedupeAddresses(address);
     // One limiter for all addresses, so the call as a whole stays within MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY.
-    const callLimiter = MirrorNodeClient.createLogsCallLimiter();
+    // With the log request limit disabled, every address gets its own limiter, as before the limit was added.
+    const callLimiter = MirrorNodeClient.isLogsRequestLimitEnabled()
+      ? MirrorNodeClient.createLogsCallLimiter()
+      : undefined;
     const logPromises = addresses.map(async (addr) => {
       throwIfRequestAborted(requestDetails);
       return this.mirrorNodeClient.getContractResultsLogsByAddress(
