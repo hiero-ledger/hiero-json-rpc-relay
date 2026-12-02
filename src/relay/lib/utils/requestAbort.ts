@@ -60,6 +60,31 @@ export function throwIfRequestAborted(requestDetails?: CancellableRequest): void
 }
 
 /**
+ * Waits for the given time, or until the signal is aborted, whichever comes first. It never rejects, so the
+ * caller decides what an abort means.
+ *
+ * @param ms - The time to wait, in milliseconds.
+ * @param signal - The signal that ends the wait early.
+ */
+export function waitUnlessAborted(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+
+    const finish = (): void => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+
+    signal?.addEventListener('abort', finish, { once: true });
+  });
+}
+
+/**
  * Reports whether an error is the cancellation raised when the caller abandons the request.
  *
  * @param error - The value thrown or returned by the failed operation.
