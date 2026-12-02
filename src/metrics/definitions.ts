@@ -246,7 +246,8 @@ export const METRICS = {
       name: 'rpc_relay_mirror_node_logs_limiter_requests',
       help:
         'Mirror Node log requests under the MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS limit of this thread at scrape ' +
-        'time: active (holding a permit) and queued (waiting for one)',
+        'time: active (holding a permit) and queued (waiting for one), and the limit itself (0 when disabled), so ' +
+        'active / limit is the share of the limit in use',
       labelNames: ['state'],
     }),
     logsLimiterWait: histogram({

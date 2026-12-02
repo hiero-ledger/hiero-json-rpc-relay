@@ -8,6 +8,7 @@ import { createLogger } from '../../logger';
 import type { ConfigKey, ConfigValue, GetTypeOfConfigKey } from './globalConfig';
 import { GlobalConfig } from './globalConfig';
 import { LoggerService } from './loggerService';
+import { logsRequestLimitPerThread } from './logsRequestLimit';
 import { ValidationService } from './validationService';
 
 // Bootstrap dotenv early so LOG_LEVEL and PRETTY_LOGS_ENABLED are available before logger construction.
@@ -32,6 +33,11 @@ export class ConfigService {
    * @private
    */
   private static readonly envFileName: string = '.env';
+
+  /**
+   * Share of a thread's Mirror Node sockets above which the log request limit draws a startup warning.
+   */
+  private static readonly LOGS_REQUEST_LIMIT_SOCKETS_WARN_RATIO = 0.7;
 
   /**
    * The singleton instance
@@ -79,6 +85,8 @@ export class ConfigService {
 
     // apply the per-entry validation rules declared in GlobalConfig.ENTRIES
     ValidationService.validate(this.envs);
+
+    this.validateLogsRequestLimit();
   }
 
   /**
@@ -167,6 +175,48 @@ export class ConfigService {
         'continues to work; the consensus node remains the authoritative nonce checker; and the HBAR limiter ' +
         'still reconciles actual fees post-execution. Only keep this flag enabled if these trade-offs are acceptable.',
     );
+  }
+
+  /**
+   * Checks the log request limit of a thread against the Mirror Node sockets of a thread. Log requests could take
+   * every socket at or above them, leaving none to the other Mirror Node calls, so that fails startup; above
+   * {@link ConfigService.LOGS_REQUEST_LIMIT_SOCKETS_WARN_RATIO} of them, a warning is logged. Nothing is checked
+   * while the limit is disabled.
+   *
+   * @throws Error when a thread's share of `MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS` reaches its socket count.
+   */
+  private validateLogsRequestLimit(): void {
+    const limitPerThread = logsRequestLimitPerThread(
+      this.get('MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS'),
+      this.get('WORKERS_POOL_ENABLED'),
+      this.get('WORKERS_POOL_MAX_THREADS'),
+    );
+    if (limitPerThread === 0) {
+      return;
+    }
+
+    const socketsPerThread = Math.min(
+      this.get('MIRROR_NODE_HTTP_MAX_SOCKETS'),
+      this.get('MIRROR_NODE_HTTP_MAX_TOTAL_SOCKETS'),
+    );
+    const limitDescription =
+      `MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS allows ${limitPerThread} log requests per thread, ` +
+      `against ${socketsPerThread} Mirror Node sockets per thread (MIRROR_NODE_HTTP_MAX_SOCKETS, ` +
+      `MIRROR_NODE_HTTP_MAX_TOTAL_SOCKETS)`;
+
+    if (limitPerThread >= socketsPerThread) {
+      throw new Error(
+        `Configuration error: ${limitDescription}. It must stay below the sockets, or log requests could take ` +
+          'all of them and leave none to the other Mirror Node calls.',
+      );
+    }
+
+    if (isMainThread && limitPerThread > socketsPerThread * ConfigService.LOGS_REQUEST_LIMIT_SOCKETS_WARN_RATIO) {
+      logger.warn(
+        `${limitDescription}, more than ${ConfigService.LOGS_REQUEST_LIMIT_SOCKETS_WARN_RATIO * 100}% of them. ` +
+          'Other Mirror Node calls may wait for a free socket while log requests are at their limit.',
+      );
+    }
   }
 
   private validateReadOnlyMode(): void {

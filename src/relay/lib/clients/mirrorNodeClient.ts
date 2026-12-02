@@ -23,6 +23,7 @@ import { type Counter, type Gauge, type Histogram, type Registry } from 'prom-cl
 import { isMainThread } from 'worker_threads';
 
 import { ConfigService } from '../../../config-service/services';
+import { logsRequestLimitPerThread } from '../../../config-service/services/logsRequestLimit';
 import { METRICS, MetricsFactory } from '../../../metrics';
 import { formatTransactionId } from '../../formatters';
 import { Utils } from '../../utils';
@@ -264,20 +265,17 @@ export class MirrorNodeClient {
   }
 
   /**
-   * Returns this thread's share of `MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS`. With the worker pool enabled, the
-   * main thread and each worker thread hold their own client and HTTP agents, so the limit is split evenly
-   * between them to keep the process total within it.
+   * Returns this thread's share of `MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS`; see {@link logsRequestLimitPerThread}.
    *
    * @returns The maximum number of log requests this thread may have in flight, at least 1, or 0 when the limit
    *   is disabled.
    */
   static logsRequestLimit(): number {
-    const limit = ConfigService.get('MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS');
-    if (limit === 0 || !ConfigService.get('WORKERS_POOL_ENABLED')) {
-      return limit;
-    }
-    const threads = ConfigService.get('WORKERS_POOL_MAX_THREADS') + 1;
-    return Math.max(1, Math.floor(limit / threads));
+    return logsRequestLimitPerThread(
+      ConfigService.get('MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS'),
+      ConfigService.get('WORKERS_POOL_ENABLED'),
+      ConfigService.get('WORKERS_POOL_MAX_THREADS'),
+    );
   }
 
   static acceptedErrorStatusesResponsePerRequestPathMap: Map<string, Array<number>> = new Map([
@@ -607,6 +605,7 @@ export class MirrorNodeClient {
       collect(this: Gauge): void {
         this.labels('active').set(MirrorNodeClient.logsRequestLimiter.activeCount);
         this.labels('queued').set(MirrorNodeClient.logsRequestLimiter.queuedCount);
+        this.labels('limit').set(MirrorNodeClient.logsRequestLimit());
       },
     });
     const inFlightPeakGauge: Gauge = metricsFactory.gauge(METRICS.mirrorNode.inFlightPeak, {

@@ -3641,6 +3641,19 @@ describe('MirrorNodeClient', async function () {
             expect(logsLimiter().queuedCount).to.equal(0);
           });
 
+          it('should report active, queued and the limit in the limiter gauge', async () => {
+            const held = holdLogRequests();
+            const logs = mirrorNodeInstance.getContractResultsLogsWithRetry(requestDetails, 4, range);
+            await waitUntil(() => held.inFlight() === 2 && logsLimiter().queuedCount === 2);
+
+            const metric = await registry.getSingleMetric('rpc_relay_mirror_node_logs_limiter_requests')!.get();
+            const byState = Object.fromEntries(metric.values.map((value) => [value.labels.state, value.value]));
+            expect(byState).to.deep.equal({ active: 2, queued: 2, limit: 2 });
+
+            held.open();
+            await logs;
+          });
+
           it('should not hold back requests to other endpoints', async () => {
             const held = holdLogRequests();
             mock.onGet('network/fees').reply(200, JSON.stringify({ fees: [] }));
