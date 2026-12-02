@@ -5,6 +5,7 @@ import { ConfigService } from '../../config-service/services';
 enum CACHE_KEY {
   ACCOUNT = 'account',
   ADMIN_CONFIG = 'ADMIN_CONFIG',
+  CUMULATIVE_GAS = 'cumulativeGas',
   CURRENT_NETWORK_EXCHANGE_RATE = 'currentNetworkExchangeRate',
   ETH_BLOCK_NUMBER = 'eth_block_number',
   ETH_CALL = 'eth_call',
