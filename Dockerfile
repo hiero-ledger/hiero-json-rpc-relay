@@ -34,8 +34,8 @@ RUN node -p "'npm_package_version=' + require('./package.json').version" > .env.
 RUN node scripts/build-standalone.js
 
 # ── Runtime ───────────────────────────────────────────────────────────────────
-# Base image: node:24-alpine for a secure, minimal footprint and fast downloads.
-FROM node:24-alpine@sha256:06d7adf3e0ef61a13f1d28682726366f97a15aa1888c934d3ecec86c33918b53 AS runtime
+# Base image: node:24-alpine3.24 for a secure, minimal footprint and fast downloads.
+FROM node:24-alpine3.24@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bbddb68061a4c AS runtime
 
 # Standard security headers and runtime-only variables.
 ENV NODE_ENV=production
