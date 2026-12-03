@@ -151,6 +151,24 @@ describe('TransactionTracingService', function () {
         expect(data.transactionId).to.equal(TX_ID);
       });
 
+      it('flags a rejected record with INSUFFICIENT_TX_FEE as a client error', async () => {
+        await service.recordRejected(HASH, { error: 'fee', hederaStatus: 'INSUFFICIENT_TX_FEE', transactionId: TX_ID });
+
+        const error = await service.getReceiptFallbackError(HASH);
+        expect(error!.isClientError).to.be.true;
+      });
+
+      it('keeps a rejected record with INSUFFICIENT_PAYER_BALANCE as a server error', async () => {
+        await service.recordRejected(HASH, {
+          error: 'payer',
+          hederaStatus: 'INSUFFICIENT_PAYER_BALANCE',
+          transactionId: TX_ID,
+        });
+
+        const error = await service.getReceiptFallbackError(HASH);
+        expect(error!.isClientError).to.be.false;
+      });
+
       it('returns a provisional -32003 error for a timedout record', async () => {
         // The SDK timeout / connection-dropped paths capture a hedera status; it must reach the receipt
         // error rather than staying visible only through admin inspection.
