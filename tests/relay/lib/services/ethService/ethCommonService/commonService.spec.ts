@@ -26,6 +26,7 @@ import {
   type MirrorNodeContractResult,
   RequestDetails,
 } from '../../../../../../src/relay/lib/types';
+import { ConcurrencyLimiter } from '../../../../../../src/relay/lib/utils/concurrencyLimiter';
 import { withOverriddenEnvsInMochaTest } from '../../../../helpers';
 
 interface PaymasterStatics {
@@ -556,6 +557,31 @@ describe('CommonService', () => {
         expect(fetch.getCall(0).args[0]).to.equal('0xa');
         expect(fetch.getCall(1).args[0]).to.equal('0xb');
         expect(logs).to.have.length(2);
+      });
+
+      withOverriddenEnvsInMochaTest({ MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: 100 }, () => {
+        it('shares one call limiter between all addresses of the call', async () => {
+          const fetch = sinon.stub(commonService['mirrorNodeClient'], 'getContractResultsLogsByAddress').resolves([]);
+
+          await commonService.getLogsByAddress(['0xa', '0xb', '0xc'], {}, requestDetails);
+          await commonService.getLogsByAddress(['0xd'], {}, requestDetails);
+
+          const limiters = fetch.getCalls().map((call) => call.args[6]);
+          expect(limiters[0]).to.be.instanceOf(ConcurrencyLimiter);
+          expect(limiters[1]).to.equal(limiters[0]);
+          expect(limiters[2]).to.equal(limiters[0]);
+          expect(limiters[3]).to.be.instanceOf(ConcurrencyLimiter).and.not.equal(limiters[0]);
+        });
+      });
+
+      withOverriddenEnvsInMochaTest({ MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: 0 }, () => {
+        it('leaves every address its own limiter when the log request limit is disabled', async () => {
+          const fetch = sinon.stub(commonService['mirrorNodeClient'], 'getContractResultsLogsByAddress').resolves([]);
+
+          await commonService.getLogsByAddress(['0xa', '0xb'], {}, requestDetails);
+
+          expect(fetch.getCalls().map((call) => call.args[6])).to.deep.equal([undefined, undefined]);
+        });
       });
     });
   });

@@ -23,6 +23,7 @@ import { type Counter, type Gauge, type Histogram, type Registry } from 'prom-cl
 import { isMainThread } from 'worker_threads';
 
 import { ConfigService } from '../../../config-service/services';
+import { logsRequestLimitPerThread } from '../../../config-service/services/logsRequestLimit';
 import { METRICS, MetricsFactory } from '../../../metrics';
 import { formatTransactionId } from '../../formatters';
 import { Utils } from '../../utils';
@@ -66,6 +67,7 @@ import type {
   QueryParamObject,
   QueryParamValue,
 } from '../types/mirrorNode';
+import { ConcurrencyLimiter, type ReleasePermit } from '../utils/concurrencyLimiter';
 import {
   getRequestAbortSignal,
   isRequestAborted,
@@ -225,6 +227,57 @@ export class MirrorNodeClient {
     MirrorNodeClient.GET_CONTRACTS_RESULTS_PRESTATE,
   ]);
 
+  /**
+   * Path labels of the log endpoints whose requests share {@link MirrorNodeClient.logsRequestLimiter}.
+   */
+  private static readonly LOGS_PATH_LABELS: ReadonlySet<string> = new Set([
+    MirrorNodeClient.GET_CONTRACT_RESULT_LOGS_ENDPOINT,
+    MirrorNodeClient.GET_CONTRACT_RESULT_LOGS_BY_ADDRESS_ENDPOINT,
+  ]);
+
+  /**
+   * Limits the Mirror Node log requests in flight at once across every call, address and client of this thread,
+   * since the per-call cap of {@link MirrorNodeClient.createLogsCallLimiter} does not bound their total.
+   */
+  private static readonly logsRequestLimiter = new ConcurrencyLimiter(() => MirrorNodeClient.logsRequestLimit());
+
+  /**
+   * Creates the limiter of one log retrieval (an `eth_getLogs` call, or the logs of one block): it caps, at
+   * `MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY`, how many timestamp slices and address fetches the retrieval runs at
+   * once across all of its addresses. A single retrieval then cannot take every permit of
+   * {@link MirrorNodeClient.logsRequestLimiter} and keep the other retrievals waiting behind its whole backlog.
+   *
+   * @returns A new limiter, to be shared by every address of the retrieval.
+   */
+  static createLogsCallLimiter(): ConcurrencyLimiter {
+    return new ConcurrencyLimiter(() => ConfigService.get('MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY'));
+  }
+
+  /**
+   * Reports whether the log request limit is enabled. `MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS` of 0, the
+   * default while the limit is being tested, disables both the process-wide limit and the per-call cap shared
+   * by the addresses of a call, which restores the previous per-address `MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY`.
+   *
+   * @returns `true` when `MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS` is greater than 0.
+   */
+  static isLogsRequestLimitEnabled(): boolean {
+    return ConfigService.get('MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS') > 0;
+  }
+
+  /**
+   * Returns this thread's share of `MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS`; see {@link logsRequestLimitPerThread}.
+   *
+   * @returns The maximum number of log requests this thread may have in flight, at least 1, or 0 when the limit
+   *   is disabled.
+   */
+  static logsRequestLimit(): number {
+    return logsRequestLimitPerThread(
+      ConfigService.get('MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS'),
+      ConfigService.get('WORKERS_POOL_ENABLED'),
+      ConfigService.get('WORKERS_POOL_MAX_THREADS'),
+    );
+  }
+
   static acceptedErrorStatusesResponsePerRequestPathMap: Map<string, Array<number>> = new Map([
     [MirrorNodeClient.GET_ACCOUNTS_BY_ID_ENDPOINT, [404]],
     [MirrorNodeClient.GET_BALANCE_ENDPOINT, [404]],
@@ -329,6 +382,7 @@ export class MirrorNodeClient {
   private readonly mirrorTickBurstHistogram: Histogram;
   private readonly mirrorResponseSizeHistogram: Histogram;
   private readonly mirrorBigIntParseCounter: Counter;
+  private readonly mirrorLogsLimiterWaitHistogram: Histogram;
 
   /** Calls in flight now, and the most at once since the last scrape. */
   private inFlight = 0;
@@ -546,6 +600,14 @@ export class MirrorNodeClient {
     this.mirrorTickBurstHistogram = metricsFactory.histogram(METRICS.mirrorNode.tickBurst);
     this.mirrorResponseSizeHistogram = metricsFactory.histogram(METRICS.mirrorNode.responseSize);
     this.mirrorBigIntParseCounter = metricsFactory.counter(METRICS.mirrorNode.bigIntParses);
+    this.mirrorLogsLimiterWaitHistogram = metricsFactory.histogram(METRICS.mirrorNode.logsLimiterWait);
+    metricsFactory.gauge(METRICS.mirrorNode.logsLimiterRequests, {
+      collect(this: Gauge): void {
+        this.labels('active').set(MirrorNodeClient.logsRequestLimiter.activeCount);
+        this.labels('queued').set(MirrorNodeClient.logsRequestLimiter.queuedCount);
+        this.labels('limit').set(MirrorNodeClient.logsRequestLimit());
+      },
+    });
     const inFlightPeakGauge: Gauge = metricsFactory.gauge(METRICS.mirrorNode.inFlightPeak, {
       collect: (): void => {
         inFlightPeakGauge.set(this.inFlightPeak);
@@ -657,7 +719,50 @@ export class MirrorNodeClient {
     return data;
   }
 
+  /**
+   * Sends a Mirror Node request. When the log request limit is enabled, requests to the log endpoints first wait
+   * for a permit of the thread-wide {@link MirrorNodeClient.logsRequestLimiter}, and hold it until their response,
+   * retries included, is handled.
+   */
   private async request<T>(
+    path: string,
+    pathLabel: string,
+    method: REQUEST_METHODS,
+    requestDetails: RequestDetails,
+    data?: unknown,
+    retries?: number,
+    maxContentLength?: number,
+  ): Promise<T | null> {
+    if (!MirrorNodeClient.LOGS_PATH_LABELS.has(pathLabel) || !MirrorNodeClient.isLogsRequestLimitEnabled()) {
+      return this.sendRequest<T>(path, pathLabel, method, requestDetails, data, retries, maxContentLength);
+    }
+
+    const release = await this.acquireLogsRequestPermit(pathLabel, requestDetails);
+    try {
+      return await this.sendRequest<T>(path, pathLabel, method, requestDetails, data, retries, maxContentLength);
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Waits for a permit of {@link MirrorNodeClient.logsRequestLimiter} and records how long the wait took.
+   *
+   * @param pathLabel - Template path of the request, used as the metric label.
+   * @param requestDetails - The request details; aborting their signal takes the request out of the queue.
+   * @returns The function that gives the permit back.
+   * @throws The caller's abort reason, when the request is abandoned while it waits.
+   */
+  private async acquireLogsRequestPermit(pathLabel: string, requestDetails: RequestDetails): Promise<ReleasePermit> {
+    const waitStart = performance.now();
+    try {
+      return await MirrorNodeClient.logsRequestLimiter.acquire(getRequestAbortSignal(requestDetails));
+    } finally {
+      this.mirrorLogsLimiterWaitHistogram.labels(pathLabel).observe(performance.now() - waitStart);
+    }
+  }
+
+  private async sendRequest<T>(
     path: string,
     pathLabel: string,
     method: REQUEST_METHODS,
@@ -1947,6 +2052,7 @@ export class MirrorNodeClient {
       MirrorNodeClient.GET_CONTRACT_RESULT_LOGS_ENDPOINT,
       requestDetails,
       sliceCount,
+      MirrorNodeClient.createLogsCallLimiter(),
       contractLogsResultsParams,
       limitOrderParams,
       limits,
@@ -1965,6 +2071,7 @@ export class MirrorNodeClient {
    * @param contractLogsResultsParams - Query parameters for contract logs results
    * @param limitOrderParams - Pagination limit and ordering parameters
    * @param limits - Optional size limits of the `eth_getLogs` call the logs are fetched for
+   * @param callLimiter - Limiter of the log retrieval, shared by all of its addresses; a new one by default
    * @returns Mature contract logs results array for the specified address
    */
   public async getContractResultsLogsByAddress(
@@ -1974,6 +2081,7 @@ export class MirrorNodeClient {
     contractLogsResultsParams?: IContractLogsResultsParams,
     limitOrderParams?: ILimitOrderParams,
     limits?: ILogsSizeLimits,
+    callLimiter: ConcurrencyLimiter = MirrorNodeClient.createLogsCallLimiter(),
   ): Promise<MirrorNodeContractLog[]> {
     if (address === constants.ZERO_ADDRESS_HEX) return [];
 
@@ -1987,6 +2095,7 @@ export class MirrorNodeClient {
       MirrorNodeClient.GET_CONTRACT_RESULT_LOGS_BY_ADDRESS_ENDPOINT,
       requestDetails,
       sliceCount,
+      callLimiter,
       contractLogsResultsParams,
       limitOrderParams,
       limits,
@@ -2005,6 +2114,7 @@ export class MirrorNodeClient {
    * @param pathLabel - Template path for error handling categorization
    * @param requestDetails - Request details for logging and tracking
    * @param sliceCount - Number of timestamp slices for parallel fetching
+   * @param callLimiter - Limiter of the log retrieval; every slice, or the sequential fetch, holds one of its permits
    * @param contractLogsResultsParams - Query parameters for contract logs results
    * @param limitOrderParams - Pagination limit and ordering parameters
    * @param limits - Optional size limits of the `eth_getLogs` call the logs are fetched for
@@ -2015,6 +2125,7 @@ export class MirrorNodeClient {
     pathLabel: string,
     requestDetails: RequestDetails,
     sliceCount: number,
+    callLimiter: ConcurrencyLimiter,
     contractLogsResultsParams?: IContractLogsResultsParams,
     limitOrderParams?: ILimitOrderParams,
     limits?: ILogsSizeLimits,
@@ -2034,6 +2145,7 @@ export class MirrorNodeClient {
           requestDetails,
           timestampRange,
           sliceCount,
+          callLimiter,
           contractLogsResultsParams,
           limitOrderParams,
           slicesLimits,
@@ -2070,22 +2182,27 @@ export class MirrorNodeClient {
     // Sequential fetching: fallback or when slicing not applicable
     const queryParams = this.prepareLogsParams(contractLogsResultsParams, limitOrderParams);
 
-    return this.fetchLogsWithImmatureRetry(
-      (options) =>
-        this.getPaginatedResults(
-          `${apiEndpoint}${queryParams}`,
-          pathLabel,
-          MirrorNodeClient.CONTRACT_RESULT_LOGS_PROPERTY,
-          requestDetails,
-          [],
-          1,
-          this.calculateMaxPage(contractLogsResultsParams),
-          options,
-        ),
-      requestDetails,
-      this.getMirrorNodeRequestRetryCount(),
-      limits,
-    );
+    const release = await callLimiter.acquire(getRequestAbortSignal(requestDetails));
+    try {
+      return await this.fetchLogsWithImmatureRetry(
+        (options) =>
+          this.getPaginatedResults(
+            `${apiEndpoint}${queryParams}`,
+            pathLabel,
+            MirrorNodeClient.CONTRACT_RESULT_LOGS_PROPERTY,
+            requestDetails,
+            [],
+            1,
+            this.calculateMaxPage(contractLogsResultsParams),
+            options,
+          ),
+        requestDetails,
+        this.getMirrorNodeRequestRetryCount(),
+        limits,
+      );
+    } finally {
+      release();
+    }
   }
 
   public async getEarliestBlock(requestDetails: RequestDetails): Promise<MirrorNodeBlock | null> {
@@ -2661,13 +2778,16 @@ export class MirrorNodeClient {
 
   /**
    * Executes timestamp slices with bounded concurrency for parallel log retrieval.
-   * Uses a sliding window approach to maintain constant request throughput.
+   * Every slice waits for a permit of the retrieval's limiter before it starts and holds it until it is done, so the
+   * retrieval runs at most `MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY` slices at once across all of its addresses.
+   * The slices are requested one at a time, so an address keeps at most one caller waiting in the limiter's queue.
    * Collects all results first, then performs deduplication to avoid race conditions.
    *
    * @param apiEndpoint - API endpoint to use for log retrieval
    * @param pathLabel - Template path for error handling categorization
    * @param requestDetails - Request details for logging and tracking
    * @param slices - Array of timestamp slice boundaries for parallel fetching
+   * @param callLimiter - Limiter of the log retrieval, shared by all of its addresses
    * @param contractLogsResultsParams - Original query parameters excluding timestamp
    * @param limitOrderParams - Pagination limit and ordering parameters
    * @param limits - Optional size limits of the `eth_getLogs` call the logs are fetched for
@@ -2679,11 +2799,11 @@ export class MirrorNodeClient {
     pathLabel: string,
     requestDetails: RequestDetails,
     slices: ITimestamp[],
+    callLimiter: ConcurrencyLimiter,
     contractLogsResultsParams: IContractLogsResultsParams | undefined,
     limitOrderParams: ILimitOrderParams | undefined,
     limits: ILogsSizeLimits | undefined,
   ): Promise<MirrorNodeContractLog[]> {
-    const concurrency: number = ConfigService.get('MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY');
     const maxAttempts = this.getMirrorNodeRequestRetryCount();
     const sliceRetries = { remaining: ConfigService.get('MIRROR_NODE_TIMESTAMP_SLICING_MAX_RETRIES') };
     const sliceResults: MirrorNodeContractLog[][] = [];
@@ -2691,20 +2811,35 @@ export class MirrorNodeClient {
 
     const slicesController = new AbortController();
     const callerSignal = getRequestAbortSignal(requestDetails);
+    const slicesSignal = callerSignal
+      ? AbortSignal.any([callerSignal, slicesController.signal])
+      : slicesController.signal;
     const slicesRequestDetails = new RequestDetails({
       requestId: requestDetails.requestId,
       ipAddress: requestDetails.ipAddress,
       connectionId: requestDetails.connectionId,
-      abortSignal: callerSignal ? AbortSignal.any([callerSignal, slicesController.signal]) : slicesController.signal,
+      abortSignal: slicesSignal,
     });
 
-    const stopSlicesAndRethrow = async (error: unknown): Promise<never> => {
-      slicesController.abort();
-      await Promise.allSettled(activeRequestsPool);
-      throw error;
+    // The first slice to fail stops the others, and its error is the one rethrown.
+    let failure: { error: unknown } | undefined;
+    const onSliceFailure = (error: unknown): void => {
+      if (!failure) {
+        failure = { error };
+        slicesController.abort();
+      }
     };
 
     for (const slice of slices) {
+      let release: ReleasePermit;
+      try {
+        release = await callLimiter.acquire(slicesSignal);
+      } catch (error) {
+        // the wait ends early only when a slice failed or the caller abandoned the request, both handled below
+        failure ??= isRequestAborted(requestDetails) ? undefined : { error };
+        break;
+      }
+
       const sliceIndex = sliceResults.length;
       sliceResults.push([]); // Pre-allocate slot for ordered results
 
@@ -2722,31 +2857,39 @@ export class MirrorNodeClient {
         );
 
       const activeRequest = (async (): Promise<void> => {
-        const data = await this.fetchLogSliceWithErrorRetry(fetchSlice, sliceRetries, slicesRequestDetails, limits);
-        sliceResults[sliceIndex] = data;
+        try {
+          sliceResults[sliceIndex] = await this.fetchLogSliceWithErrorRetry(
+            fetchSlice,
+            sliceRetries,
+            slicesRequestDetails,
+            limits,
+          );
+        } finally {
+          release();
+        }
       })();
 
       // Add the activeRequest to the pool and set up self-cleanup
-      const cleanup = (): void => {
-        activeRequestsPool.delete(activeRequest);
-      };
       activeRequestsPool.add(activeRequest);
-      activeRequest.then(cleanup, cleanup);
+      activeRequest.then(
+        () => activeRequestsPool.delete(activeRequest),
+        (error: unknown) => {
+          activeRequestsPool.delete(activeRequest);
+          onSliceFailure(error);
+        },
+      );
 
-      // Throttle: pause iteration when concurrency limit is reached
-      // Resume and add new requests to the pool when any active request completes
-      if (activeRequestsPool.size >= concurrency) {
-        await Promise.race(activeRequestsPool).catch(stopSlicesAndRethrow);
-      }
-
-      if (isRequestAborted(requestDetails)) {
+      if (failure || isRequestAborted(requestDetails)) {
         break;
       }
     }
 
     // Wait for all remaining requests to complete
-    await Promise.all(activeRequestsPool).catch(stopSlicesAndRethrow);
+    await Promise.allSettled(activeRequestsPool);
 
+    if (failure) {
+      throw failure.error;
+    }
     throwIfRequestAborted(requestDetails);
 
     // Merge all slice results with deduplication (single-threaded, no race condition)
@@ -2781,6 +2924,7 @@ export class MirrorNodeClient {
    * @param requestDetails - Request details for logging and tracking
    * @param timestampRange - Timestamp range array to validate and parse
    * @param sliceCount - Number of slices to create for parallel fetching
+   * @param callLimiter - Limiter of the log retrieval, shared by all of its addresses
    * @param contractLogsResultsParams - Original query parameters excluding timestamp
    * @param limitOrderParams - Pagination limit and ordering parameters
    * @param limits - Optional size limits of the `eth_getLogs` call the logs are fetched for
@@ -2792,6 +2936,7 @@ export class MirrorNodeClient {
     requestDetails: RequestDetails,
     timestampRange: unknown,
     sliceCount: number,
+    callLimiter: ConcurrencyLimiter,
     contractLogsResultsParams: IContractLogsResultsParams | undefined,
     limitOrderParams: ILimitOrderParams | undefined,
     limits?: ILogsSizeLimits,
@@ -2814,6 +2959,7 @@ export class MirrorNodeClient {
       pathLabel,
       requestDetails,
       slices,
+      callLimiter,
       contractLogsResultsParams,
       limitOrderParams,
       limits,

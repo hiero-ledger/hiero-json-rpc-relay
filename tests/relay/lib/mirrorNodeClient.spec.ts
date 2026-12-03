@@ -3570,6 +3570,329 @@ describe('MirrorNodeClient', async function () {
         });
       });
     });
+
+    describe('MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS', () => {
+      const range = { timestamp: ['gte:1707944548.000000000', 'lte:1707944552.000000000'] };
+      const logsLimiter = (): { activeCount: number; queuedCount: number } => MirrorNodeClient['logsRequestLimiter'];
+      let openHeldRequests: (() => void) | undefined;
+
+      afterEach(async () => {
+        // a failed test must not leave permits held for the next ones, since the limiter is shared
+        openHeldRequests?.();
+        openHeldRequests = undefined;
+        await waitUntil(() => logsLimiter().activeCount === 0 && logsLimiter().queuedCount === 0);
+      });
+
+      /**
+       * Answers every log request only once `open` resolves, counting how many were in flight at once.
+       */
+      const holdLogRequests = (): { open: () => void; inFlight: () => number; peak: () => number } => {
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        let inFlight = 0;
+        let peak = 0;
+        let count = 0;
+        mock.onGet(/results\/logs.*/).reply(async () => {
+          inFlight++;
+          peak = Math.max(peak, inFlight);
+          await gate;
+          inFlight--;
+          const i = count++;
+          return [200, JSON.stringify({ logs: [createMockLog(`1707944548.${i}00000000`, i, `0xabc${i}`)] })];
+        });
+        openHeldRequests = release;
+        return { open: release, inFlight: () => inFlight, peak: () => peak };
+      };
+
+      const waitUntil = async (condition: () => boolean): Promise<void> => {
+        for (let i = 0; i < 100 && !condition(); i++) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        expect(condition()).to.be.true;
+      };
+
+      withOverriddenEnvsInMochaTest(
+        {
+          MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: 2,
+          MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY: 30,
+          // pinned, since a worker pool would split the limit and other suites may leave it enabled
+          WORKERS_POOL_ENABLED: false,
+        },
+        () => {
+          it('should cap log requests in flight across calls, addresses and slices', async () => {
+            const held = holdLogRequests();
+
+            const calls = Promise.all([
+              mirrorNodeInstance.getContractResultsLogsWithRetry(requestDetails, 4, range),
+              mirrorNodeInstance.getContractResultsLogsByAddress(random20BytesAddress(), requestDetails, 4, range),
+              mirrorNodeInstance.getContractResultsLogsByAddress(random20BytesAddress(), requestDetails, 4, range),
+            ]);
+
+            await waitUntil(() => held.inFlight() === 2 && logsLimiter().queuedCount === 10);
+            expect(logsLimiter().activeCount).to.equal(2);
+
+            held.open();
+            const results = await calls;
+
+            expect(results.map((logs) => logs.length)).to.deep.equal([4, 4, 4]);
+            expect(mock.history.get.length).to.equal(12);
+            expect(held.peak()).to.equal(2);
+            expect(logsLimiter().activeCount).to.equal(0);
+            expect(logsLimiter().queuedCount).to.equal(0);
+          });
+
+          it('should report active, queued and the limit in the limiter gauge', async () => {
+            const held = holdLogRequests();
+            const logs = mirrorNodeInstance.getContractResultsLogsWithRetry(requestDetails, 4, range);
+            await waitUntil(() => held.inFlight() === 2 && logsLimiter().queuedCount === 2);
+
+            const metric = await registry.getSingleMetric('rpc_relay_mirror_node_logs_limiter_requests')!.get();
+            const byState = Object.fromEntries(metric.values.map((value) => [value.labels.state, value.value]));
+            expect(byState).to.deep.equal({ active: 2, queued: 2, limit: 2 });
+
+            held.open();
+            await logs;
+          });
+
+          it('should not hold back requests to other endpoints', async () => {
+            const held = holdLogRequests();
+            mock.onGet('network/fees').reply(200, JSON.stringify({ fees: [] }));
+
+            const logs = mirrorNodeInstance.getContractResultsLogsWithRetry(requestDetails, 4, range);
+            await waitUntil(() => held.inFlight() === 2 && logsLimiter().queuedCount === 2);
+
+            const fees = await mirrorNodeInstance.get('network/fees', 'network/fees', requestDetails);
+            expect(fees).to.deep.equal({ fees: [] });
+
+            held.open();
+            expect(await logs).to.have.length(4);
+          });
+
+          it('should take an abandoned request out of the queue without sending it', async () => {
+            const held = holdLogRequests();
+            const controller = new AbortController();
+            const abandonable = new RequestDetails({
+              requestId: 'abandoned',
+              ipAddress: '0.0.0.0',
+              abortSignal: controller.signal,
+            });
+
+            const first = mirrorNodeInstance.getContractResultsLogsWithRetry(requestDetails, 2, range);
+            await waitUntil(() => held.inFlight() === 2);
+            const abandoned = mirrorNodeInstance.getContractResultsLogsByAddress(
+              random20BytesAddress(),
+              abandonable,
+              2,
+              range,
+            );
+            await waitUntil(() => logsLimiter().queuedCount === 2);
+
+            controller.abort();
+            await expect(abandoned).to.be.rejectedWith(/aborted/i);
+            expect(logsLimiter().queuedCount).to.equal(0);
+
+            held.open();
+            expect(await first).to.have.length(2);
+            expect(mock.history.get.length).to.equal(2);
+            expect(logsLimiter().activeCount).to.equal(0);
+          });
+
+          it('should release the permit when a log request fails', async () => {
+            mock.onGet(/results\/logs.*/).reply(400, JSON.stringify({ _status: { messages: [{ message: 'boom' }] } }));
+
+            await expect(
+              mirrorNodeInstance.getContractResultsLogsByAddress(random20BytesAddress(), requestDetails, 1, range),
+            ).to.be.rejected;
+            expect(logsLimiter().activeCount).to.equal(0);
+            expect(logsLimiter().queuedCount).to.equal(0);
+          });
+        },
+      );
+
+      describe('per-call cap (MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY)', () => {
+        withOverriddenEnvsInMochaTest(
+          {
+            MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: 4,
+            MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY: 2,
+            WORKERS_POOL_ENABLED: false,
+          },
+          () => {
+            it('should cap the slices of one call across all of its addresses', async () => {
+              const held = holdLogRequests();
+              const callLimiter = MirrorNodeClient.createLogsCallLimiter();
+              const fetchAddress = (): Promise<MirrorNodeContractLog[]> =>
+                mirrorNodeInstance.getContractResultsLogsByAddress(
+                  random20BytesAddress(),
+                  requestDetails,
+                  4,
+                  range,
+                  undefined,
+                  undefined,
+                  callLimiter,
+                );
+
+              const call = Promise.all([fetchAddress(), fetchAddress(), fetchAddress()]);
+              await waitUntil(() => held.inFlight() === 2 && callLimiter.queuedCount === 3);
+              // the call stays within its own cap, so it leaves the rest of the shared limit unused
+              expect(logsLimiter().activeCount).to.equal(2);
+              expect(logsLimiter().queuedCount).to.equal(0);
+
+              held.open();
+              expect((await call).map((logs) => logs.length)).to.deep.equal([4, 4, 4]);
+              expect(held.peak()).to.equal(2);
+            });
+
+            it('should cap the sequential fetches of one call across all of its addresses', async () => {
+              const held = holdLogRequests();
+              const callLimiter = MirrorNodeClient.createLogsCallLimiter();
+              const addresses = Array.from({ length: 5 }, () => random20BytesAddress());
+
+              const call = Promise.all(
+                addresses.map((address) =>
+                  mirrorNodeInstance.getContractResultsLogsByAddress(
+                    address,
+                    requestDetails,
+                    1,
+                    range,
+                    undefined,
+                    undefined,
+                    callLimiter,
+                  ),
+                ),
+              );
+              await waitUntil(() => held.inFlight() === 2 && callLimiter.queuedCount === 3);
+
+              held.open();
+              expect(await call).to.have.length(5);
+              expect(held.peak()).to.equal(2);
+              expect(mock.history.get.length).to.equal(5);
+            });
+
+            it('should let another call start while a large call is still running', async () => {
+              const held = holdLogRequests();
+              const largeCallLimiter = MirrorNodeClient.createLogsCallLimiter();
+              const largeCall = Promise.all(
+                Array.from({ length: 3 }, () =>
+                  mirrorNodeInstance.getContractResultsLogsByAddress(
+                    random20BytesAddress(),
+                    requestDetails,
+                    4,
+                    range,
+                    undefined,
+                    undefined,
+                    largeCallLimiter,
+                  ),
+                ),
+              );
+              await waitUntil(() => held.inFlight() === 2);
+
+              const otherCall = mirrorNodeInstance.getContractResultsLogsWithRetry(requestDetails, 4, range);
+              // without a per-call cap, the large call's 12 slices would hold all 4 permits and queue ahead of these
+              await waitUntil(() => held.inFlight() === 4);
+              expect(logsLimiter().queuedCount).to.equal(0);
+
+              held.open();
+              expect(await otherCall).to.have.length(4);
+              expect((await largeCall).map((logs) => logs.length)).to.deep.equal([4, 4, 4]);
+            });
+
+            it('should stop the other slices and release their permits when a slice fails', async () => {
+              const callLimiter = MirrorNodeClient.createLogsCallLimiter();
+              let count = 0;
+              mock.onGet(/results\/logs.*/).reply(() => {
+                const i = count++;
+                return i === 1
+                  ? [400, JSON.stringify({ _status: { messages: [{ message: 'boom' }] } })]
+                  : [200, JSON.stringify({ logs: [createMockLog(`1707944548.${i}00000000`, i, `0xabc${i}`)] })];
+              });
+
+              // a 400 is not retried and does not fall back to sequential fetching, so the call fails
+              await expect(
+                mirrorNodeInstance.getContractResultsLogsByAddress(
+                  random20BytesAddress(),
+                  requestDetails,
+                  4,
+                  range,
+                  undefined,
+                  undefined,
+                  callLimiter,
+                ),
+              ).to.be.rejectedWith(/boom/);
+
+              // the slices after the failed one are never started
+              expect(mock.history.get.length).to.be.lessThan(4);
+              expect(callLimiter.activeCount).to.equal(0);
+              expect(callLimiter.queuedCount).to.equal(0);
+            });
+          },
+        );
+      });
+
+      withOverriddenEnvsInMochaTest(
+        {
+          MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: 0,
+          MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY: 30,
+          WORKERS_POOL_ENABLED: false,
+        },
+        () => {
+          it('should not hold back any log request when the limit is disabled', async () => {
+            const held = holdLogRequests();
+
+            const calls = Promise.all([
+              mirrorNodeInstance.getContractResultsLogsWithRetry(requestDetails, 4, range),
+              mirrorNodeInstance.getContractResultsLogsByAddress(random20BytesAddress(), requestDetails, 4, range),
+              mirrorNodeInstance.getContractResultsLogsByAddress(random20BytesAddress(), requestDetails, 4, range),
+            ]);
+
+            await waitUntil(() => held.inFlight() === 12);
+            expect(logsLimiter().activeCount).to.equal(0);
+            expect(logsLimiter().queuedCount).to.equal(0);
+
+            held.open();
+            expect((await calls).map((logs) => logs.length)).to.deep.equal([4, 4, 4]);
+          });
+        },
+      );
+
+      describe('logsRequestLimit', () => {
+        withOverriddenEnvsInMochaTest(
+          { MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: 100, WORKERS_POOL_ENABLED: false },
+          () => {
+            it('should give the whole limit to the only thread when workers are disabled', () => {
+              expect(MirrorNodeClient.logsRequestLimit()).to.equal(100);
+            });
+          },
+        );
+
+        withOverriddenEnvsInMochaTest(
+          { MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: 100, WORKERS_POOL_ENABLED: true, WORKERS_POOL_MAX_THREADS: 4 },
+          () => {
+            it('should split the limit between the main thread and the worker threads', () => {
+              expect(MirrorNodeClient.logsRequestLimit()).to.equal(20);
+            });
+          },
+        );
+
+        withOverriddenEnvsInMochaTest(
+          { MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: 3, WORKERS_POOL_ENABLED: true, WORKERS_POOL_MAX_THREADS: 4 },
+          () => {
+            it('should leave every thread at least one permit', () => {
+              expect(MirrorNodeClient.logsRequestLimit()).to.equal(1);
+            });
+          },
+        );
+
+        withOverriddenEnvsInMochaTest(
+          { MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: 0, WORKERS_POOL_ENABLED: true, WORKERS_POOL_MAX_THREADS: 4 },
+          () => {
+            it('should report the limit as disabled on every thread when it is 0', () => {
+              expect(MirrorNodeClient.logsRequestLimit()).to.equal(0);
+              expect(MirrorNodeClient.isLogsRequestLimitEnabled()).to.be.false;
+            });
+          },
+        );
+      });
+    });
   });
 
   describe('response body parsing', () => {

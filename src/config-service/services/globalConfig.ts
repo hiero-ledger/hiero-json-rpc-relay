@@ -569,6 +569,15 @@ const _CONFIG = {
     required: false,
     defaultValue: 100,
   },
+  MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: {
+    type: 'number',
+    required: false,
+    // 0 disables the limit while it is being tested
+    defaultValue: 0,
+    validation: (value: number) =>
+      (Number.isInteger(value) && value >= 0) ||
+      'MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS must be an integer of 0 (disabled) or greater.',
+  },
   MIRROR_NODE_MAX_REDIRECTS: {
     type: 'number',
     required: false,

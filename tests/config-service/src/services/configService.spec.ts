@@ -292,4 +292,84 @@ describe('ConfigService tests', async function () {
       );
     });
   });
+
+  describe('validateLogsRequestLimit', () => {
+    const keys = [
+      'MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS',
+      'MIRROR_NODE_HTTP_MAX_SOCKETS',
+      'MIRROR_NODE_HTTP_MAX_TOTAL_SOCKETS',
+      'WORKERS_POOL_ENABLED',
+      'WORKERS_POOL_MAX_THREADS',
+    ] as const;
+    const mutableEnvs = (): Record<string, unknown> =>
+      ConfigService['getInstance']()['envs'] as unknown as Record<string, unknown>;
+    const validate = (): void => ConfigService['getInstance']()['validateLogsRequestLimit']();
+
+    let initialValues: Record<string, unknown>;
+
+    before(() => {
+      initialValues = Object.fromEntries(keys.map((key) => [key, mutableEnvs()[key]]));
+    });
+
+    beforeEach(() => {
+      Object.assign(mutableEnvs(), {
+        MIRROR_NODE_HTTP_MAX_SOCKETS: 300,
+        MIRROR_NODE_HTTP_MAX_TOTAL_SOCKETS: 300,
+        WORKERS_POOL_ENABLED: false,
+        WORKERS_POOL_MAX_THREADS: 4,
+      });
+    });
+
+    after(() => {
+      Object.assign(mutableEnvs(), initialValues);
+    });
+
+    it('should not check a disabled limit', () => {
+      mutableEnvs()['MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS'] = 0;
+      mutableEnvs()['MIRROR_NODE_HTTP_MAX_SOCKETS'] = 1;
+
+      expect(validate).to.not.throw();
+    });
+
+    it('should accept a limit below the sockets, warning or not', () => {
+      for (const limit of [100, 210, 250, 299]) {
+        mutableEnvs()['MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS'] = limit;
+        expect(validate, `limit ${limit}`).to.not.throw();
+      }
+    });
+
+    it('should fail when the limit reaches the sockets', () => {
+      for (const limit of [300, 400]) {
+        mutableEnvs()['MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS'] = limit;
+        expect(validate, `limit ${limit}`).to.throw(
+          `Configuration error: MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS allows ${limit} log requests per thread, ` +
+            'against 300 Mirror Node sockets per thread',
+        );
+      }
+    });
+
+    it('should compare against the lower of the two socket caps', () => {
+      mutableEnvs()['MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS'] = 100;
+      mutableEnvs()['MIRROR_NODE_HTTP_MAX_TOTAL_SOCKETS'] = 100;
+
+      expect(validate).to.throw('against 100 Mirror Node sockets per thread');
+    });
+
+    it("should check each thread's share when the worker pool is enabled", () => {
+      Object.assign(mutableEnvs(), {
+        WORKERS_POOL_ENABLED: true,
+        WORKERS_POOL_MAX_THREADS: 4,
+        MIRROR_NODE_HTTP_MAX_SOCKETS: 100,
+        MIRROR_NODE_HTTP_MAX_TOTAL_SOCKETS: 100,
+      });
+
+      // 400 is split between the main thread and 4 workers: 80 per thread, below the 100 sockets of each
+      mutableEnvs()['MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS'] = 400;
+      expect(validate).to.not.throw();
+
+      // 500 gives each thread 100, as many as its sockets
+      mutableEnvs()['MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS'] = 500;
+      expect(validate).to.throw('allows 100 log requests per thread, against 100 Mirror Node sockets per thread');
+    });
+  });
 });
