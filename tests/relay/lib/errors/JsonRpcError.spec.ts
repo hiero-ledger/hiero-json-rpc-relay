@@ -290,19 +290,22 @@ describe('Errors', () => {
       });
 
       [
-        { status: 'INVALID_SIGNATURE', client: true },
-        { status: 'INSUFFICIENT_PAYER_BALANCE', client: false },
-        { status: 'INSUFFICIENT_TX_FEE', client: false },
-        { status: 'WRONG_NONCE', client: true },
-        { status: 'BUSY', client: false },
-        { status: 'PLATFORM_NOT_ACTIVE', client: false },
-      ].forEach(({ status, client }) => {
+        { status: 'INVALID_SIGNATURE', client: true, receiptClient: true },
+        { status: 'INSUFFICIENT_PAYER_BALANCE', client: false, receiptClient: false },
+        { status: 'INSUFFICIENT_TX_FEE', client: false, receiptClient: true },
+        { status: 'WRONG_NONCE', client: true, receiptClient: true },
+        { status: 'BUSY', client: false, receiptClient: false },
+        { status: 'PLATFORM_NOT_ACTIVE', client: false, receiptClient: false },
+      ].forEach(({ status, client, receiptClient }) => {
         it(`classifies Hedera status ${status} as ${client ? 'client' : 'server'}`, () => {
           expect(predefined.CONSENSUS_NODE_ERROR(status, 1, 'x').isClientError).to.equal(client);
           expect(predefined.TRANSACTION_REJECTED(status).isClientError).to.equal(client);
+        });
+
+        it(`classifies Hedera status ${status} from a receipt as ${receiptClient ? 'client' : 'server'}`, () => {
           expect(
             predefined.TRANSACTION_REJECTED_DETAILED({ txHash: '0x1', hederaStatus: status }).isClientError,
-          ).to.equal(client);
+          ).to.equal(receiptClient);
         });
       });
 

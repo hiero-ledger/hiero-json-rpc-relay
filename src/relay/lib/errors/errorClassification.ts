@@ -66,3 +66,26 @@ export const CLIENT_HEDERA_STATUSES: ReadonlySet<string> = new Set([
 export function isClientHederaStatus(status: string | undefined): boolean {
   return status !== undefined && CLIENT_HEDERA_STATUSES.has(status);
 }
+
+/**
+ * Hedera statuses that are client errors when a receipt reports them, on top of {@link CLIENT_HEDERA_STATUSES}.
+ *
+ * `INSUFFICIENT_TX_FEE` is left out of the general list because at submit time the relay's own fee settings can
+ * cause it. A receipt lookup only reports the outcome of a transaction submitted earlier: answering it is no
+ * failure of the relay, and a client that keeps polling a rejected transaction would otherwise write one
+ * `ERROR` line per poll.
+ */
+const RECEIPT_ONLY_CLIENT_HEDERA_STATUSES: ReadonlySet<string> = new Set(['INSUFFICIENT_TX_FEE']);
+
+/**
+ * Whether a Hedera status reported for a rejected transaction in a receipt lookup means the client's transaction
+ * was wrong.
+ *
+ * @param status - The Hedera status name, as `Status.toString()` returns it.
+ * @returns `true` when the status is in {@link CLIENT_HEDERA_STATUSES} or {@link RECEIPT_ONLY_CLIENT_HEDERA_STATUSES}.
+ */
+export function isClientReceiptHederaStatus(status: string | undefined): boolean {
+  return (
+    status !== undefined && (CLIENT_HEDERA_STATUSES.has(status) || RECEIPT_ONLY_CLIENT_HEDERA_STATUSES.has(status))
+  );
+}
