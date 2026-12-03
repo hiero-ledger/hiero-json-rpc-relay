@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { decodeErrorMessage } from '../../formatters';
-import { isClientHederaStatus, isClientHttpStatus } from './errorClassification';
+import { isClientHederaStatus, isClientHttpStatus, isClientReceiptHederaStatus } from './errorClassification';
 
 export class JsonRpcError extends Error {
   public code: number;
@@ -484,7 +484,8 @@ export const predefined = {
   /**
    * The single `-32003` shape every rejected-transaction path returns, so the traced-outcome fallback and
    * the Mirror-Node immature-record path cannot diverge in the `data` clients decode.
-   * A client error when the Hedera status is one of `CLIENT_HEDERA_STATUSES` (e.g. `WRONG_NONCE` from the receipt).
+   * Only receipt lookups return it, so it is a client error when `isClientReceiptHederaStatus` accepts the Hedera
+   * status (e.g. `WRONG_NONCE` or `INSUFFICIENT_TX_FEE` from the receipt).
    *
    * @param details.txHash - The offending transaction's keccak256 hash (lower-cased).
    * @param details.hederaStatus - The underlying Hedera status code (e.g. `WRONG_NONCE`), when known.
@@ -504,7 +505,7 @@ export const predefined = {
     new JsonRpcError({
       code: -32003,
       message: details.message ?? `Transaction rejected: ${details.hederaStatus ?? details.detail ?? 'unknown reason'}`,
-      clientError: isClientHederaStatus(details.hederaStatus),
+      clientError: isClientReceiptHederaStatus(details.hederaStatus),
       data: {
         txHash: details.txHash,
         detail: details.detail,

@@ -7,6 +7,7 @@ import {
   CLIENT_HEDERA_STATUSES,
   isClientHederaStatus,
   isClientHttpStatus,
+  isClientReceiptHederaStatus,
 } from '../../../../src/relay/lib/errors/errorClassification';
 
 describe('errorClassification', () => {
@@ -53,6 +54,23 @@ describe('errorClassification', () => {
       }
 
       expect([...CLIENT_HEDERA_STATUSES].filter((status) => !known.has(status))).to.deep.equal([]);
+    });
+  });
+
+  describe('isClientReceiptHederaStatus', () => {
+    it('treats every status of the general client list as a client error', () => {
+      [...CLIENT_HEDERA_STATUSES].forEach((status) => expect(isClientReceiptHederaStatus(status)).to.be.true);
+    });
+
+    it('treats INSUFFICIENT_TX_FEE from a receipt as a client error', () => {
+      expect(isClientReceiptHederaStatus(Status.InsufficientTxFee.toString())).to.be.true;
+    });
+
+    it('keeps payer statuses and any other status as server errors', () => {
+      expect(isClientReceiptHederaStatus(Status.InsufficientPayerBalance.toString())).to.be.false;
+      expect(isClientReceiptHederaStatus(Status.PayerAccountNotFound.toString())).to.be.false;
+      expect(isClientReceiptHederaStatus(Status.Busy.toString())).to.be.false;
+      expect(isClientReceiptHederaStatus(undefined)).to.be.false;
     });
   });
 });
