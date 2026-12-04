@@ -1909,6 +1909,89 @@ describe('MirrorNodeClient', async function () {
       // Both slices should have been queried
       expect(mock.history.get.length).to.equal(2);
     });
+
+    describe('first page before slicing', () => {
+      const SLICE_COUNT = 2;
+      const NEXT_LINK = `/api/v1/contracts/${testAddress}/results/logs?limit=100&timestamp=gt:1707944548.000000001`;
+
+      // only the first page requests the original range; every slice has its own bounds
+      const isWholeRange = (url: string): boolean =>
+        url.includes(validTimestampRange[0]) && url.includes(validTimestampRange[1]);
+
+      const requestUrls = (): string[] => mock.history.get.map((req) => decodeURIComponent(req.url || ''));
+
+      const wholeRangeRequests = (): number => requestUrls().filter(isWholeRange).length;
+
+      const sliceRequests = (): number => requestUrls().filter((url) => !isWholeRange(url)).length;
+
+      // answers the first page with the given logs and next link, and every slice with one log of its own
+      const replyToAddressLogs = (firstPageLogs: MirrorNodeContractLog[], next: string | null = null): void => {
+        let sliceLogIndex = 100;
+
+        mock.onGet(/contracts\/.*\/results\/logs.*/).reply((config) => {
+          if (isWholeRange(decodeURIComponent(config.url || ''))) {
+            return [200, JSON.stringify({ logs: firstPageLogs, links: { next } })];
+          }
+
+          const sliceLog = createMockLog(`1707944549.${sliceLogIndex}000000`, sliceLogIndex, `0xslice${sliceLogIndex}`);
+          sliceLogIndex++;
+
+          return [200, JSON.stringify({ logs: [sliceLog], links: { next: null } })];
+        });
+      };
+
+      const fetchAddressLogs = (sliceCount: number = SLICE_COUNT): Promise<MirrorNodeContractLog[]> =>
+        mirrorNodeInstance.getContractResultsLogsByAddress(
+          testAddress,
+          requestDetails,
+          sliceCount,
+          { timestamp: validTimestampRange },
+          undefined,
+        );
+
+      it('should return the first page and send no slices when the page has no next link', async () => {
+        replyToAddressLogs([
+          createMockLog('1707944548.100000000', 0, '0xfirst0'),
+          createMockLog('1707944548.200000000', 1, '0xfirst1'),
+        ]);
+
+        const result = await fetchAddressLogs();
+
+        expect(result.map((l) => l.transaction_hash)).to.deep.equal(['0xfirst0', '0xfirst1']);
+        expect(wholeRangeRequests()).to.equal(1);
+        expect(sliceRequests()).to.equal(0);
+      });
+
+      it('should return no logs and send no slices when the first page is empty', async () => {
+        replyToAddressLogs([]);
+
+        const result = await fetchAddressLogs();
+
+        expect(result).to.deep.equal([]);
+        expect(wholeRangeRequests()).to.equal(1);
+        expect(sliceRequests()).to.equal(0);
+      });
+
+      it('should slice the address and drop the first page when the page has a next link', async () => {
+        replyToAddressLogs([createMockLog('1707944548.100000000', 0, '0xfirst0')], NEXT_LINK);
+
+        const result = await fetchAddressLogs();
+
+        // one log from each slice, and not the log of the first page
+        expect(result.map((l) => l.transaction_hash)).to.deep.equal(['0xslice100', '0xslice101']);
+        expect(wholeRangeRequests()).to.equal(1);
+        expect(sliceRequests()).to.equal(SLICE_COUNT);
+      });
+
+      it('should send a single request when sliceCount=1', async () => {
+        replyToAddressLogs([createMockLog('1707944548.100000000', 0, '0xfirst0')]);
+
+        const result = await fetchAddressLogs(1);
+
+        expect(result.map((l) => l.transaction_hash)).to.deep.equal(['0xfirst0']);
+        expect(mock.history.get.length).to.equal(1);
+      });
+    });
   });
 
   it('`getContractCurrentStateByAddressAndSlot`', async () => {
