@@ -2007,6 +2007,68 @@ describe('MirrorNodeClient', async function () {
         expect(result.map((l) => l.transaction_hash)).to.deep.equal(['0xfirst0']);
         expect(mock.history.get.length).to.equal(1);
       });
+
+      describe('immature records', () => {
+        const matureLog = createMockLog('1707944548.100000000', 0, '0xfirst0');
+        const immatureLog = { ...matureLog, transaction_index: null, block_number: null, block_hash: '0x' };
+
+        let retryDelay: sinon.SinonStub;
+
+        beforeEach(() => {
+          retryDelay = sinon.stub(mirrorNodeInstance, 'getMirrorNodeRetryDelay').returns(1);
+        });
+
+        afterEach(() => {
+          retryDelay.restore();
+        });
+
+        it('should fetch the first page again until its records are mature', async () => {
+          let firstPages = 0;
+          mock.onGet(/contracts\/.*\/results\/logs.*/).reply(() => {
+            const logs = firstPages++ === 0 ? [immatureLog] : [matureLog];
+
+            return [200, JSON.stringify({ logs, links: { next: null } })];
+          });
+
+          const result = await fetchAddressLogs();
+
+          expect(result).to.deep.equal([matureLog]);
+          expect(wholeRangeRequests()).to.equal(2);
+          expect(sliceRequests()).to.equal(0);
+        });
+
+        it('should not wait for a first page that is dropped, since the slices fetch its records again', async () => {
+          replyToAddressLogs([immatureLog as unknown as MirrorNodeContractLog], NEXT_LINK);
+
+          const result = await fetchAddressLogs();
+
+          expect(result.map((l) => l.transaction_hash)).to.deep.equal(['0xslice100', '0xslice101']);
+          expect(wholeRangeRequests()).to.equal(1);
+          expect(sliceRequests()).to.equal(SLICE_COUNT);
+        });
+      });
+
+      it('should send no slices when the request is aborted while the first page is fetched', async () => {
+        const controller = new AbortController();
+        const abortable = new RequestDetails({
+          requestId: 'aborted',
+          ipAddress: '0.0.0.0',
+          abortSignal: controller.signal,
+        });
+        mock.onGet(/contracts\/.*\/results\/logs.*/).reply(() => {
+          controller.abort();
+
+          return [200, JSON.stringify({ logs: [], links: { next: NEXT_LINK } })];
+        });
+
+        const fetch = mirrorNodeInstance.getContractResultsLogsByAddress(testAddress, abortable, SLICE_COUNT, {
+          timestamp: validTimestampRange,
+        });
+
+        await expect(fetch).to.be.rejectedWith(/aborted/i);
+        expect(wholeRangeRequests()).to.equal(1);
+        expect(sliceRequests()).to.equal(0);
+      });
     });
   });
 
