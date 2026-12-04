@@ -88,6 +88,7 @@ type MirrorCounterName =
   | 'timeoutRetries'
   | 'logSliceFailures'
   | 'logSequentialFallbacks'
+  | 'logAddressFetches'
   | 'blockRangeCacheWrites'
   | 'blockCacheHits';
 
@@ -590,6 +591,7 @@ export class MirrorNodeClient {
       timeoutRetries: metricsFactory.counter(METRICS.mirrorNode.timeoutRetries),
       logSliceFailures: metricsFactory.counter(METRICS.mirrorNode.logSliceFailures),
       logSequentialFallbacks: metricsFactory.counter(METRICS.mirrorNode.logSequentialFallbacks),
+      logAddressFetches: metricsFactory.counter(METRICS.mirrorNode.logAddressFetches),
       blockRangeCacheWrites: metricsFactory.counter(METRICS.mirrorNode.blockRangeCacheWrites),
       blockCacheHits: metricsFactory.counter(METRICS.mirrorNode.blockCacheHits),
     };
@@ -2146,6 +2148,8 @@ export class MirrorNodeClient {
         limitOrderParams,
         limits,
       );
+
+      this.incrementMirrorCounter('logAddressFetches', firstPage.hasNextPage ? 'sliced' : 'first_page');
 
       if (!firstPage.hasNextPage) {
         return firstPage.logs;

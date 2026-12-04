@@ -2048,6 +2048,88 @@ describe('MirrorNodeClient', async function () {
         });
       });
 
+      describe('address fetch counter', () => {
+        // A dedicated registry, since every client built on the shared one replaces its metrics.
+        let counterRegistry: Registry;
+        let client: MirrorNodeClient;
+        let clientMock: MockAdapter;
+
+        beforeEach(() => {
+          counterRegistry = new Registry();
+          client = new MirrorNodeClient(ConfigService.get('MIRROR_NODE_URL'), logger, counterRegistry, cacheService);
+          clientMock = new MockAdapter(client.getMirrorNodeRestInstance());
+        });
+
+        afterEach(() => {
+          clientMock.restore();
+        });
+
+        // how many address fetches ended with each outcome
+        const addressFetches = async (): Promise<{ first_page: number; sliced: number }> => {
+          const metric = await counterRegistry.getSingleMetric('rpc_relay_mirror_node_log_address_fetch_count')!.get();
+          const valueOf = (outcome: string): number =>
+            metric.values.find((value) => value.labels.outcome === outcome)?.value ?? 0;
+
+          return { first_page: valueOf('first_page'), sliced: valueOf('sliced') };
+        };
+
+        // answers the first page with the given next link, and every slice with no logs
+        const replyToFirstPage = (next: string | null): void => {
+          clientMock.onGet(/contracts\/.*\/results\/logs.*/).reply((config) => {
+            const links = { next: isWholeRange(decodeURIComponent(config.url || '')) ? next : null };
+
+            return [200, JSON.stringify({ logs: [], links })];
+          });
+        };
+
+        const fetchAddress = (sliceCount: number = SLICE_COUNT): Promise<MirrorNodeContractLog[]> =>
+          client.getContractResultsLogsByAddress(testAddress, requestDetails, sliceCount, {
+            timestamp: validTimestampRange,
+          });
+
+        it('should count a fetch that ended with its first page', async () => {
+          replyToFirstPage(null);
+
+          await fetchAddress();
+
+          expect(await addressFetches()).to.deep.equal({ first_page: 1, sliced: 0 });
+        });
+
+        it('should count a fetch that went on to its slices', async () => {
+          replyToFirstPage(NEXT_LINK);
+
+          await fetchAddress();
+
+          expect(await addressFetches()).to.deep.equal({ first_page: 0, sliced: 1 });
+        });
+
+        it('should not count a fetch with sliceCount=1', async () => {
+          replyToFirstPage(null);
+
+          await fetchAddress(1);
+
+          expect(await addressFetches()).to.deep.equal({ first_page: 0, sliced: 0 });
+        });
+
+        it('should not count a fetch without an address', async () => {
+          clientMock.onGet(/contracts\/results\/logs.*/).reply(200, JSON.stringify({ logs: [] }));
+
+          await client.getContractResultsLogsWithRetry(requestDetails, SLICE_COUNT, {
+            timestamp: validTimestampRange,
+          });
+
+          expect(await addressFetches()).to.deep.equal({ first_page: 0, sliced: 0 });
+        });
+
+        it('should not count a fetch whose first page failed', async () => {
+          clientMock.onGet(/contracts\/.*\/results\/logs.*/).reply(500, JSON.stringify({ _status: { messages: [] } }));
+
+          await expect(fetchAddress()).to.be.rejected;
+
+          expect(await addressFetches()).to.deep.equal({ first_page: 0, sliced: 0 });
+        });
+      });
+
       it('should send no slices when the request is aborted while the first page is fetched', async () => {
         const controller = new AbortController();
         const abortable = new RequestDetails({
