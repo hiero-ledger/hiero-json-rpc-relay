@@ -7,7 +7,7 @@ import chai, { expect } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 import { ethers } from 'ethers';
 import pino, { type Logger } from 'pino';
-import { Registry } from 'prom-client';
+import { type Histogram, type MetricValueWithName, Registry } from 'prom-client';
 import proxyquire from 'proxyquire';
 import sinon from 'sinon';
 
@@ -3604,6 +3604,25 @@ describe('MirrorNodeClient', async function () {
         return { open: release, inFlight: () => inFlight, peak: () => peak };
       };
 
+      /**
+       * Totals of the limiter wait histogram for one scope: observations, their sum in ms, and those of at most 10 ms.
+       */
+      const limiterWaits = async (scope: 'global' | 'call'): Promise<{ count: number; sum: number; fast: number }> => {
+        // read from the client itself, since another client built on the same registry replaces it there
+        const metric = await (mirrorNodeInstance['mirrorLogsLimiterWaitHistogram'] as Histogram).get();
+        const total = (suffix: string, le?: string): number =>
+          metric.values
+            .filter(
+              (value) =>
+                (value as MetricValueWithName<string>).metricName ===
+                  `rpc_relay_mirror_node_logs_limiter_wait_${suffix}` &&
+                value.labels.scope === scope &&
+                (le === undefined || String(value.labels.le) === le),
+            )
+            .reduce((sum, value) => sum + value.value, 0);
+        return { count: total('count'), sum: total('sum'), fast: total('bucket', '10') };
+      };
+
       const waitUntil = async (condition: () => boolean): Promise<void> => {
         for (let i = 0; i < 100 && !condition(); i++) {
           await new Promise((resolve) => setImmediate(resolve));
@@ -3823,6 +3842,58 @@ describe('MirrorNodeClient', async function () {
               expect(mock.history.get.length).to.be.lessThan(4);
               expect(callLimiter.activeCount).to.equal(0);
               expect(callLimiter.queuedCount).to.equal(0);
+            });
+
+            it('should record the wait for the per-call cap, counted from when the slices were ready', async () => {
+              const callBefore = await limiterWaits('call');
+              const globalBefore = await limiterWaits('global');
+              const held = holdLogRequests();
+
+              const logs = mirrorNodeInstance.getContractResultsLogsByAddress(
+                random20BytesAddress(),
+                requestDetails,
+                4,
+                range,
+              );
+              await waitUntil(() => held.inFlight() === 2);
+              await new Promise((resolve) => setTimeout(resolve, 25));
+              held.open();
+              expect(await logs).to.have.length(4);
+
+              const call = await limiterWaits('call');
+              const global = await limiterWaits('global');
+              expect(call.count - callBefore.count).to.equal(4);
+              // the first 2 slices get a permit at once, the other 2 wait for the held ones
+              expect(call.fast - callBefore.fast).to.equal(2);
+              expect(call.sum - callBefore.sum).to.be.at.least(2 * 20);
+              expect(global.count - globalBefore.count).to.equal(4);
+            });
+          },
+        );
+
+        withOverriddenEnvsInMochaTest(
+          {
+            MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS: 0,
+            MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY: 2,
+            WORKERS_POOL_ENABLED: false,
+          },
+          () => {
+            it('should record the wait for the per-address cap while the limit is disabled', async () => {
+              const callBefore = await limiterWaits('call');
+              const globalBefore = await limiterWaits('global');
+              mock
+                .onGet(/results\/logs.*/)
+                .reply(200, JSON.stringify({ logs: [createMockLog('1707944548.000000000', 0, '0xabc0')] }));
+
+              await mirrorNodeInstance.getContractResultsLogsByAddress(
+                random20BytesAddress(),
+                requestDetails,
+                4,
+                range,
+              );
+
+              expect((await limiterWaits('call')).count - callBefore.count).to.equal(4);
+              expect((await limiterWaits('global')).count - globalBefore.count).to.equal(0);
             });
           },
         );
