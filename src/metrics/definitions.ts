@@ -260,9 +260,11 @@ export const METRICS = {
     logsLimiterWait: histogram({
       name: 'rpc_relay_mirror_node_logs_limiter_wait',
       help:
-        'Time in milliseconds a Mirror Node log request waited for a permit of the MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS ' +
-        'limit before it was sent. It is not part of rpc_relay_mirror_response',
-      labelNames: ['method'],
+        'Time in milliseconds a Mirror Node log request waited for a permit before it was sent, by scope: global for the ' +
+        'MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS limit of the thread, call for the MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY ' +
+        'cap of its log retrieval (per address while the limit is 0), counted from when the retrieval had the request ready. ' +
+        'A request that waits for both is observed once per scope. It is not part of rpc_relay_mirror_response',
+      labelNames: ['method', 'scope'],
       buckets: MIRROR_NODE_PHASE_MS_BUCKETS,
     }),
     blockRangeCacheWrites: counter({
