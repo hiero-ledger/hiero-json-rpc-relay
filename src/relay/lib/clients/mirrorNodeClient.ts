@@ -2280,7 +2280,7 @@ export class MirrorNodeClient {
     const queryParams = this.prepareLogsParams(contractLogsResultsParams, limitOrderParams);
     let hasNextPage = false;
 
-    const release = await callLimiter.acquire(getRequestAbortSignal(requestDetails));
+    const release = await this.acquireLogsCallPermit(callLimiter, pathLabel, getRequestAbortSignal(requestDetails));
     try {
       const logs = await this.fetchLogsWithImmatureRetry(
         async (options) => {

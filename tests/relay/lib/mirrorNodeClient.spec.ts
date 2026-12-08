@@ -4112,7 +4112,25 @@ describe('MirrorNodeClient', async function () {
             it('should record the wait for the per-call cap, counted from when the slices were ready', async () => {
               const callBefore = await limiterWaits('call');
               const globalBefore = await limiterWaits('global');
-              const held = holdLogRequests();
+              let openSlices!: () => void;
+              const gate = new Promise<void>((resolve) => (openSlices = resolve));
+              let slicesInFlight = 0;
+              let count = 0;
+
+              // the first page is answered at once with a next link, and only the slices are held
+              mock.onGet(/results\/logs.*/).reply(async (config) => {
+                if (isFirstPageOfAddress(decodeURIComponent(config.url || ''))) {
+                  return [200, JSON.stringify({ logs: [], links: { next: NEXT_LINK } })];
+                }
+
+                slicesInFlight++;
+                await gate;
+                slicesInFlight--;
+
+                const i = count++;
+                return [200, JSON.stringify({ logs: [createMockLog(`1707944548.${i}00000000`, i, `0xabc${i}`)] })];
+              });
+              openHeldRequests = openSlices;
 
               const logs = mirrorNodeInstance.getContractResultsLogsByAddress(
                 random20BytesAddress(),
@@ -4120,18 +4138,20 @@ describe('MirrorNodeClient', async function () {
                 4,
                 range,
               );
-              await waitUntil(() => held.inFlight() === 2);
+              await waitUntil(() => slicesInFlight === 2);
               await new Promise((resolve) => setTimeout(resolve, 25));
-              held.open();
+              openSlices();
               expect(await logs).to.have.length(4);
 
               const call = await limiterWaits('call');
               const global = await limiterWaits('global');
-              expect(call.count - callBefore.count).to.equal(4);
-              // the first 2 slices get a permit at once, the other 2 wait for the held ones
-              expect(call.fast - callBefore.fast).to.equal(2);
+
+              // the first page and the 4 slices
+              expect(call.count - callBefore.count).to.equal(5);
+              // the first page and the first 2 slices get a permit at once, the other 2 wait for the held ones
+              expect(call.fast - callBefore.fast).to.equal(3);
               expect(call.sum - callBefore.sum).to.be.at.least(2 * 20);
-              expect(global.count - globalBefore.count).to.equal(4);
+              expect(global.count - globalBefore.count).to.equal(5);
             });
           },
         );
@@ -4146,9 +4166,14 @@ describe('MirrorNodeClient', async function () {
             it('should record the wait for the per-address cap while the limit is disabled', async () => {
               const callBefore = await limiterWaits('call');
               const globalBefore = await limiterWaits('global');
-              mock
-                .onGet(/results\/logs.*/)
-                .reply(200, JSON.stringify({ logs: [createMockLog('1707944548.000000000', 0, '0xabc0')] }));
+              mock.onGet(/results\/logs.*/).reply((config) => {
+                // the next link on the first page sends the address on to its slices
+                if (isFirstPageOfAddress(decodeURIComponent(config.url || ''))) {
+                  return [200, JSON.stringify({ logs: [], links: { next: NEXT_LINK } })];
+                }
+
+                return [200, JSON.stringify({ logs: [createMockLog('1707944548.000000000', 0, '0xabc0')] })];
+              });
 
               await mirrorNodeInstance.getContractResultsLogsByAddress(
                 random20BytesAddress(),
@@ -4157,7 +4182,8 @@ describe('MirrorNodeClient', async function () {
                 range,
               );
 
-              expect((await limiterWaits('call')).count - callBefore.count).to.equal(4);
+              // the first page and the 4 slices
+              expect((await limiterWaits('call')).count - callBefore.count).to.equal(5);
               expect((await limiterWaits('global')).count - globalBefore.count).to.equal(0);
             });
           },
