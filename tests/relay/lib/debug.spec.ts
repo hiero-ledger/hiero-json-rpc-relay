@@ -1890,6 +1890,28 @@ describe('Debug API Test Suite', async function () {
           expect(result[2]).to.deep.equal({ txHash: contractResultWrongNonce.hash, result: {} });
         });
 
+        it('should fail the block trace when an account lookup of one transaction fails', async function () {
+          const balanceError = new Error('Failed to fetch the balance');
+          const contractAddress = '0x0000000000000000000000000000000000000409';
+          const action = {
+            from: contractAddress,
+            caller_type: constants.TYPE_CONTRACT,
+            timestamp: '1696438011.462526383',
+          } as ContractAction;
+
+          sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves([contractResult1]);
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([action]);
+          sinon.stub(mirrorNodeInstance, 'resolveEntityType').resolves({
+            type: constants.TYPE_CONTRACT,
+            entity: { contract_id: '0.0.1033', evm_address: contractAddress },
+          } as unknown as { type: string; entity: IMirrorNodeEntity });
+          sinon.stub(mirrorNodeInstance, 'getBalanceAtTimestamp').rejects(balanceError);
+
+          await expect(
+            debugService.traceBlockByNumber(blockNumber, { tracer: TracerType.PrestateTracer }, requestDetails),
+          ).to.be.rejected;
+        });
+
         it('should apply the prestateTracer options to every transaction', async function () {
           const emptyAccount = {
             '0x00000000000000000000000000000000000004d2': { balance: '0x0', nonce: 0, code: '0x', storage: {} },
@@ -3226,36 +3248,83 @@ describe('Debug API Test Suite', async function () {
         ).to.be.rejectedWith('Failed to retrieve transaction information');
       });
 
-      it('should handle entity resolution errors', async function () {
-        sinon
-          .stub(mirrorNodeInstance, 'getContractsResultsActions')
-          .withArgs(transactionHash, sinon.match.any)
-          .resolves(actionsResponseMock);
+      describe('a failed account lookup', async function () {
+        const lookupError = new Error('Failed to resolve contract');
+        const balanceError = new Error('Failed to fetch the balance');
+        const cacheKey = `${constants.CACHE_KEY.PRESTATE_TRACER}_${transactionHash}`;
 
-        // Mock contract result (returns SUCCESS so not a pre-execution failure)
-        sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves({ result: 'SUCCESS' });
-
-        sinon.stub(mirrorNodeInstance, 'resolveEntityType').callsFake(async (address) => {
-          if (address === contractAddress) {
-            throw new Error('Failed to resolve contract');
-          } else if (address === accountAddress) {
-            return accountEntityMock;
-          }
-          return null;
+        beforeEach(() => {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves(actionsResponseMock);
+          sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves(contractResultMock);
         });
 
-        sinon
-          .stub(mirrorNodeInstance, 'getBalanceAtTimestamp')
-          .withArgs(sinon.match.any, sinon.match.any, sinon.match.any)
-          .resolves(contractBalanceMock);
+        const stubFailingEntityLookup = (): void => {
+          sinon.stub(mirrorNodeInstance, 'resolveEntityType').callsFake(async (address) => {
+            if (address === contractAddress) {
+              throw lookupError;
+            }
 
-        const result = await debugService.prestateFromContractState(transactionHash, requestDetails);
+            return accountEntityMock;
+          });
 
-        expect(Object.keys(result)).to.have.lengthOf(1);
-        expect(result).to.have.property(accountEvmAddress);
-        expect(result).to.not.have.property(contractEvmAddress);
+          sinon.stub(mirrorNodeInstance, 'getBalanceAtTimestamp').resolves(contractBalanceMock);
+        };
 
-        expect(result[accountEvmAddress]).to.have.all.keys(['balance', 'nonce', 'code', 'storage']);
+        const stubFailingBalanceFetch = (): void => {
+          sinon.stub(mirrorNodeInstance, 'resolveEntityType').callsFake(async (address) => {
+            return address === contractAddress ? contractEntityMock : accountEntityMock;
+          });
+
+          sinon.stub(mirrorNodeInstance, 'getBalanceAtTimestamp').rejects(balanceError);
+        };
+
+        it('should fail when the lookup of an account fails', async function () {
+          stubFailingEntityLookup();
+
+          await expect(debugService.prestateFromContractState(transactionHash, requestDetails)).to.be.rejectedWith(
+            lookupError,
+          );
+        });
+
+        it('should fail when the balance fetch of a contract fails', async function () {
+          stubFailingBalanceFetch();
+
+          await expect(debugService.prestateFromContractState(transactionHash, requestDetails)).to.be.rejectedWith(
+            balanceError,
+          );
+        });
+
+        it('should not cache the prestate when the lookup of an account fails', async function () {
+          stubFailingEntityLookup();
+
+          await expect(debugService.prestateFromContractState(transactionHash, requestDetails)).to.be.rejected;
+
+          const cached = await cacheService.getAsync(cacheKey, 'test');
+
+          expect(cached).to.be.null;
+        });
+
+        it('should not cache the prestate when the balance fetch of a contract fails', async function () {
+          stubFailingBalanceFetch();
+
+          await expect(debugService.prestateFromContractState(transactionHash, requestDetails)).to.be.rejected;
+
+          const cached = await cacheService.getAsync(cacheKey, 'test');
+
+          expect(cached).to.be.null;
+        });
+
+        it('should return the whole prestate on the next call after a failed one', async function () {
+          stubFailingBalanceFetch();
+
+          await expect(debugService.prestateFromContractState(transactionHash, requestDetails)).to.be.rejected;
+
+          (mirrorNodeInstance.getBalanceAtTimestamp as sinon.SinonStub).resolves(contractBalanceMock);
+
+          const result = await debugService.prestateFromContractState(transactionHash, requestDetails);
+
+          expect(result).to.deep.equal(expectedResult);
+        });
       });
 
       it('should handle entities without EVM address', async function () {

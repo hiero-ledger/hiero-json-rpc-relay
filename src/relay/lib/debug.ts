@@ -870,58 +870,47 @@ export class DebugImpl implements Debug {
 
     await Promise.all(
       accountEntities.map(async (accountEntity) => {
-        try {
-          // Resolve entity type (contract or account)
-          const entityObject = await this.mirrorNodeClient.resolveEntityType(
-            accountEntity.address,
-            DebugImpl.debugTraceTransaction,
+        // Resolve entity type (contract or account)
+        const entityObject = await this.mirrorNodeClient.resolveEntityType(
+          accountEntity.address,
+          DebugImpl.debugTraceTransaction,
+          requestDetails,
+          [accountEntity.type],
+          1,
+          accountEntity.timestamp,
+        );
+
+        if (!entityObject || !entityObject.entity?.evm_address) return;
+
+        const evmAddress = entityObject.entity.evm_address;
+
+        // Process based on entity type
+        if (entityObject.type === constants.TYPE_CONTRACT) {
+          const contractId = entityObject.entity.contract_id;
+
+          // A contract the transaction created has no state before it
+          if (createdContractIds.includes(contractId!)) return;
+
+          const balanceResponse = await this.mirrorNodeClient.getBalanceAtTimestamp(
+            contractId!,
             requestDetails,
-            [accountEntity.type],
-            1,
             accountEntity.timestamp,
           );
 
-          if (!entityObject || !entityObject.entity?.evm_address) return;
-
-          const evmAddress = entityObject.entity.evm_address;
-
-          // Process based on entity type
-          if (entityObject.type === constants.TYPE_CONTRACT) {
-            const contractId = entityObject.entity.contract_id;
-
-            // A contract the transaction created has no state before it
-            if (createdContractIds.includes(contractId!)) return;
-
-            const balanceResponse = await this.mirrorNodeClient.getBalanceAtTimestamp(
-              contractId!,
-              requestDetails,
-              accountEntity.timestamp,
-            );
-
-            // Add contract data to result
-            result[evmAddress] = {
-              balance: numberTo0x(tinybarsToWeibars(balanceResponse!.balances[0]?.balance ?? 0) ?? 0),
-              nonce: entityObject.entity.nonce!,
-              code: entityObject.entity.runtime_bytecode!,
-              storage: storageFromStateChanges(stateChanges, contractId!),
-            };
-          } else if (entityObject.type === constants.TYPE_ACCOUNT) {
-            result[evmAddress] = {
-              balance: numberTo0x(tinybarsToWeibars(entityObject.entity.balance?.balance ?? 0) ?? 0),
-              nonce: entityObject.entity.ethereum_nonce!,
-              code: '0x',
-              storage: {},
-            };
-          }
-        } catch (error) {
-          if (isRequestAbortedError(error)) throw error;
-
-          this.logger.error(
-            `Error processing entity %s for transaction %s: %s`,
-            accountEntity.address,
-            transactionHash,
-            error,
-          );
+          // Add contract data to result
+          result[evmAddress] = {
+            balance: numberTo0x(tinybarsToWeibars(balanceResponse!.balances[0]?.balance ?? 0) ?? 0),
+            nonce: entityObject.entity.nonce!,
+            code: entityObject.entity.runtime_bytecode!,
+            storage: storageFromStateChanges(stateChanges, contractId!),
+          };
+        } else if (entityObject.type === constants.TYPE_ACCOUNT) {
+          result[evmAddress] = {
+            balance: numberTo0x(tinybarsToWeibars(entityObject.entity.balance?.balance ?? 0) ?? 0),
+            nonce: entityObject.entity.ethereum_nonce!,
+            code: '0x',
+            storage: {},
+          };
         }
       }),
     );
