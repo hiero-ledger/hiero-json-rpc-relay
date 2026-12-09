@@ -28,9 +28,10 @@ import {
   type ContractAction,
   type EntityTraceStateMap,
   type IAccountBalancesPage,
-  type IContractStateEntry,
   type IMirrorNodeEntity,
   type MirrorNodeContractResult,
+  type MirrorNodeContractResultDetails,
+  type MirrorNodeContractResultStateChange,
   RequestDetails,
 } from '../../../src/relay/lib/types';
 import { assertExists } from '../../helpers/typeAssertions';
@@ -2849,18 +2850,35 @@ describe('Debug API Test Suite', async function () {
       ],
     } as unknown as IAccountBalancesPage;
 
-    const contractStateMock = [
-      {
-        address: contractAddress,
-        slot: '0x0',
-        value: '0x1',
-      },
-      {
-        address: contractAddress,
-        slot: '0x1',
-        value: '0x2',
-      },
-    ] as unknown as IContractStateEntry[];
+    const otherContractId = '0.0.1034';
+    const otherContractEvmAddress = '0x000000000000000000000000000000000000040a';
+
+    const writtenSlot = '0x0000000000000000000000000000000000000000000000000000000000000001';
+    const readSlot = '0x0000000000000000000000000000000000000000000000000000000000000002';
+    const zeroSlot = '0x0000000000000000000000000000000000000000000000000000000000000003';
+    const valueBefore = '0x000000000000000000000000000000000000000000000000000000000000000a';
+    const valueAfter = '0x000000000000000000000000000000000000000000000000000000000000000b';
+
+    const makeStateChange = (
+      overrides: Partial<MirrorNodeContractResultStateChange>,
+    ): MirrorNodeContractResultStateChange => ({
+      address: contractEvmAddress,
+      contract_id: contractId,
+      slot: writtenSlot,
+      value_read: valueBefore,
+      value_written: valueAfter,
+      ...overrides,
+    });
+
+    // A written slot, a slot that was only read, a zero-valued slot, and a slot of another contract
+    const stateChangesMock: MirrorNodeContractResultStateChange[] = [
+      makeStateChange({}),
+      makeStateChange({ slot: readSlot, value_written: null }),
+      makeStateChange({ slot: zeroSlot, value_read: constants.ZERO_HEX_32_BYTE }),
+      makeStateChange({ address: otherContractEvmAddress, contract_id: otherContractId, slot: readSlot }),
+    ];
+
+    const contractResultMock = { result: 'SUCCESS', state_changes: stateChangesMock };
 
     const expectedResult = {
       [contractEvmAddress]: {
@@ -2868,8 +2886,9 @@ describe('Debug API Test Suite', async function () {
         nonce: 1,
         code: '0x608060405234801561001057600080fd5b50600436106100415760003560e01c8063',
         storage: {
-          '0x0': '0x1',
-          '0x1': '0x2',
+          [writtenSlot]: valueBefore,
+          [readSlot]: valueBefore,
+          [zeroSlot]: constants.ZERO_HEX_32_BYTE,
         },
       },
       [accountEvmAddress]: {
@@ -2888,16 +2907,8 @@ describe('Debug API Test Suite', async function () {
     });
 
     withOverriddenEnvsInMochaTest({ DEBUG_API_ENABLED: true }, () => {
-      it('should fetch and format prestate data for a transaction', async function () {
-        // Set up stubs
-        sinon
-          .stub(mirrorNodeInstance, 'getContractsResultsActions')
-          .withArgs(transactionHash, sinon.match.any)
-          .resolves(actionsResponseMock);
-
-        // Mock contract result (returns SUCCESS so not a pre-execution failure)
-        sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves({ result: 'SUCCESS' });
-
+      // Stubs the lookups of the two accounts of `actionsResponseMock`
+      const stubAccountLookups = (): void => {
         sinon.stub(mirrorNodeInstance, 'resolveEntityType').callsFake(async (address) => {
           if (address === contractAddress) {
             return contractEntityMock;
@@ -2911,14 +2922,130 @@ describe('Debug API Test Suite', async function () {
           .stub(mirrorNodeInstance, 'getBalanceAtTimestamp')
           .withArgs(contractId, sinon.match.any, sinon.match.any)
           .resolves(contractBalanceMock);
+      };
 
+      it('should fetch and format prestate data for a transaction', async function () {
         sinon
-          .stub(mirrorNodeInstance, 'getContractState')
-          .withArgs(contractId, sinon.match.any, sinon.match.any)
-          .resolves(contractStateMock);
+          .stub(mirrorNodeInstance, 'getContractsResultsActions')
+          .withArgs(transactionHash, sinon.match.any)
+          .resolves(actionsResponseMock);
+
+        const getContractResultStub = sinon
+          .stub(mirrorNodeInstance, 'getContractResultWithRetry')
+          .resolves(contractResultMock);
+
+        stubAccountLookups();
 
         const result = await debugService.prestateFromContractState(transactionHash, requestDetails);
+
         expect(result).to.deep.equal(expectedResult);
+        expect(getContractResultStub.calledOnce).to.be.true;
+      });
+
+      describe('storage from the state changes', async function () {
+        const traceWithStateChanges = async (
+          stateChanges: MirrorNodeContractResultStateChange[] | undefined,
+        ): Promise<EntityTraceStateMap> => {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves(actionsResponseMock);
+          sinon
+            .stub(mirrorNodeInstance, 'getContractResultWithRetry')
+            .resolves({ result: 'SUCCESS', state_changes: stateChanges });
+
+          stubAccountLookups();
+
+          return debugService.prestateFromContractState(transactionHash, requestDetails);
+        };
+
+        it('should return only the slots the transaction touched on the contract', async function () {
+          const result = await traceWithStateChanges(stateChangesMock);
+
+          expect(result[contractEvmAddress].storage).to.deep.equal({
+            [writtenSlot]: valueBefore,
+            [readSlot]: valueBefore,
+            [zeroSlot]: constants.ZERO_HEX_32_BYTE,
+          });
+        });
+
+        it('should return the value before the transaction, not the written one', async function () {
+          const result = await traceWithStateChanges([makeStateChange({})]);
+
+          expect(result[contractEvmAddress].storage).to.deep.equal({ [writtenSlot]: valueBefore });
+        });
+
+        it('should return a 32-byte zero for a slot without a value read', async function () {
+          const result = await traceWithStateChanges([makeStateChange({ value_read: null })]);
+
+          expect(result[contractEvmAddress].storage).to.deep.equal({ [writtenSlot]: constants.ZERO_HEX_32_BYTE });
+        });
+
+        it('should return an empty storage for a contract with no touched slot', async function () {
+          const result = await traceWithStateChanges([
+            makeStateChange({ address: otherContractEvmAddress, contract_id: otherContractId }),
+          ]);
+
+          expect(result[contractEvmAddress].storage).to.deep.equal({});
+        });
+
+        it('should return an empty storage when the transaction has no state changes', async function () {
+          const result = await traceWithStateChanges([]);
+
+          expect(result[contractEvmAddress].storage).to.deep.equal({});
+        });
+
+        it('should return an empty storage when the contract result has no state changes field', async function () {
+          const result = await traceWithStateChanges(undefined);
+
+          expect(result[contractEvmAddress].storage).to.deep.equal({});
+        });
+
+        it('should not request the contract state', async function () {
+          await traceWithStateChanges(stateChangesMock);
+
+          const stateRequests = restMock.history.get.filter((request) => request.url?.includes('/state'));
+
+          expect(stateRequests).to.be.empty;
+        });
+
+        it('should fetch the contract result by hash when the given one is from the block list', async function () {
+          const getContractResultStub = sinon
+            .stub(mirrorNodeInstance, 'getContractResultWithRetry')
+            .resolves(contractResultMock);
+
+          stubAccountLookups();
+
+          // An entry of the block's contract results list has no state changes
+          const contractResultFromList = { result: 'SUCCESS', hash: transactionHash } as MirrorNodeContractResult;
+
+          const result = await debugService.prestateFromContractState(
+            transactionHash,
+            requestDetails,
+            actionsResponseMock,
+            contractResultFromList,
+          );
+
+          expect(result).to.deep.equal(expectedResult);
+          expect(getContractResultStub.calledOnce).to.be.true;
+          expect(getContractResultStub.firstCall.args).to.deep.equal([
+            mirrorNodeInstance.getContractResult.name,
+            [transactionHash, requestDetails],
+          ]);
+        });
+
+        it('should not fetch the contract result again when the given one has the state changes', async function () {
+          const getContractResultStub = sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry');
+
+          stubAccountLookups();
+
+          const result = await debugService.prestateFromContractState(
+            transactionHash,
+            requestDetails,
+            actionsResponseMock,
+            contractResultMock as MirrorNodeContractResultDetails,
+          );
+
+          expect(result).to.deep.equal(expectedResult);
+          expect(getContractResultStub.called).to.be.false;
+        });
       });
 
       it('should return cached results when available', async function () {
@@ -2928,8 +3055,7 @@ describe('Debug API Test Suite', async function () {
           .withArgs(transactionHash, sinon.match.any)
           .resolves(actionsResponseMock);
 
-        // Mock contract result (returns SUCCESS so not a pre-execution failure)
-        sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves({ result: 'SUCCESS' });
+        sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves(contractResultMock);
 
         const resolveEntityTypeStub = sinon.stub(mirrorNodeInstance, 'resolveEntityType').callsFake(async (address) => {
           if (address === contractAddress) {
@@ -2945,11 +3071,6 @@ describe('Debug API Test Suite', async function () {
           .withArgs(contractId, sinon.match.any, sinon.match.any)
           .resolves(contractBalanceMock);
 
-        const getContractStateStub = sinon
-          .stub(mirrorNodeInstance, 'getContractState')
-          .withArgs(contractId, sinon.match.any, sinon.match.any)
-          .resolves(contractStateMock);
-
         // First call should fetch from API
         const firstResult = await debugService.prestateFromContractState(transactionHash, requestDetails);
 
@@ -2964,7 +3085,6 @@ describe('Debug API Test Suite', async function () {
         getContractsResultsActionsStub.resetHistory();
         resolveEntityTypeStub.resetHistory();
         getBalanceAtTimestampStub.resetHistory();
-        getContractStateStub.resetHistory();
 
         // Second call should use cache
         const secondResult = await debugService.prestateFromContractState(transactionHash, requestDetails);
@@ -2976,7 +3096,6 @@ describe('Debug API Test Suite', async function () {
         expect(getContractsResultsActionsStub.called).to.be.false;
         expect(resolveEntityTypeStub.called).to.be.false;
         expect(getBalanceAtTimestampStub.called).to.be.false;
-        expect(getContractStateStub.called).to.be.false;
       });
 
       it('should handle empty actions array', async function () {
