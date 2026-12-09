@@ -3048,6 +3048,66 @@ describe('Debug API Test Suite', async function () {
         });
       });
 
+      describe('contracts created by the transaction', async function () {
+        const traceWithCreatedContracts = async (createdContractIds: string[]): Promise<EntityTraceStateMap> => {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves(actionsResponseMock);
+          sinon
+            .stub(mirrorNodeInstance, 'getContractResultWithRetry')
+            .resolves({ ...contractResultMock, created_contract_ids: createdContractIds });
+
+          stubAccountLookups();
+
+          return debugService.prestateFromContractState(transactionHash, requestDetails);
+        };
+
+        it('should leave out a contract the transaction created', async function () {
+          const result = await traceWithCreatedContracts([contractId]);
+
+          expect(result).to.not.have.property(contractEvmAddress);
+        });
+
+        it('should still return the other accounts of the transaction', async function () {
+          const result = await traceWithCreatedContracts([contractId]);
+
+          expect(result).to.deep.equal({ [accountEvmAddress]: expectedResult[accountEvmAddress] });
+        });
+
+        it('should return a contract that another contract ID was created for', async function () {
+          const result = await traceWithCreatedContracts([otherContractId]);
+
+          expect(result).to.deep.equal(expectedResult);
+        });
+
+        it('should not fetch the balance of a created contract', async function () {
+          await traceWithCreatedContracts([contractId]);
+
+          const getBalanceAtTimestampStub = mirrorNodeInstance.getBalanceAtTimestamp as sinon.SinonStub;
+
+          expect(getBalanceAtTimestampStub.called).to.be.false;
+        });
+
+        it('should leave out a created contract when the contract result is from the block list', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves(contractResultMock);
+
+          stubAccountLookups();
+
+          const contractResultFromList = {
+            result: 'SUCCESS',
+            hash: transactionHash,
+            created_contract_ids: [contractId],
+          } as MirrorNodeContractResult;
+
+          const result = await debugService.prestateFromContractState(
+            transactionHash,
+            requestDetails,
+            actionsResponseMock,
+            contractResultFromList,
+          );
+
+          expect(result).to.deep.equal({ [accountEvmAddress]: expectedResult[accountEvmAddress] });
+        });
+      });
+
       it('should return cached results when available', async function () {
         // Create stubs that return expected data AND track calls
         const getContractsResultsActionsStub = sinon

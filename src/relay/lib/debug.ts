@@ -865,6 +865,7 @@ export class DebugImpl implements Debug {
     if (accountEntities.length === 0) return {};
 
     const stateChanges = await this.getStateChanges(transactionHash, transactionsResponse, requestDetails);
+    const createdContractIds = transactionsResponse?.created_contract_ids ?? [];
     const result: EntityTraceStateMap = {};
 
     await Promise.all(
@@ -887,6 +888,9 @@ export class DebugImpl implements Debug {
           // Process based on entity type
           if (entityObject.type === constants.TYPE_CONTRACT) {
             const contractId = entityObject.entity.contract_id;
+
+            // A contract the transaction created has no state before it
+            if (createdContractIds.includes(contractId!)) return;
 
             const balanceResponse = await this.mirrorNodeClient.getBalanceAtTimestamp(
               contractId!,
