@@ -478,10 +478,7 @@ describe('Request cancellation', function () {
         } as ContractAction;
         sinon.stub(mirrorNodeClient, 'getContractsResultsActions').resolves([action]);
         sinon.stub(mirrorNodeClient, 'getContractResultWithRetry').resolves({ hash: TX_HASH });
-        sinon.stub(mirrorNodeClient, 'resolveEntityType').resolves({
-          type: constants.TYPE_CONTRACT,
-          entity: { contract_id: '0.0.2', evm_address: contractAddress },
-        });
+        sinon.stub(mirrorNodeClient, 'getContract').resolves({ contract_id: '0.0.2', evm_address: contractAddress });
         sinon.stub(mirrorNodeClient, 'getBalanceAtTimestamp').rejects(abortError);
         const cacheSetSpy = sinon.spy(cacheService, 'set');
 
@@ -504,8 +501,8 @@ describe('Request cancellation', function () {
         } as ContractAction;
         sinon.stub(mirrorNodeClient, 'getContractsResultsActions').resolves([action]);
         sinon.stub(mirrorNodeClient, 'getContractResultWithRetry').resolves({ hash: TX_HASH });
-        // resolveEntityType turns an aborted lookup into null, like any other failed lookup.
-        sinon.stub(mirrorNodeClient, 'resolveEntityType').callsFake(async () => {
+        // The request is abandoned while an account that does not exist is looked up.
+        sinon.stub(mirrorNodeClient, 'getAccount').callsFake(async () => {
           controller.abort(abortError);
           return null;
         });

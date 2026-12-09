@@ -59,6 +59,7 @@ import type {
 } from './types';
 import type {
   ContractAction,
+  IMirrorNodeEntity,
   MirrorNodeBlock,
   MirrorNodeContractResult,
   MirrorNodeContractResultDetails,
@@ -870,23 +871,15 @@ export class DebugImpl implements Debug {
 
     await Promise.all(
       accountEntities.map(async (accountEntity) => {
-        // Resolve entity type (contract or account)
-        const entityObject = await this.mirrorNodeClient.resolveEntityType(
-          accountEntity.address,
-          DebugImpl.debugTraceTransaction,
-          requestDetails,
-          [accountEntity.type],
-          1,
-          accountEntity.timestamp,
-        );
+        const entity = await this.getEntityOfAction(accountEntity, requestDetails);
 
-        if (!entityObject || !entityObject.entity?.evm_address) return;
+        if (!entity?.evm_address) return;
 
-        const evmAddress = entityObject.entity.evm_address;
+        const evmAddress = entity.evm_address;
 
         // Process based on entity type
-        if (entityObject.type === constants.TYPE_CONTRACT) {
-          const contractId = entityObject.entity.contract_id;
+        if (accountEntity.type === constants.TYPE_CONTRACT) {
+          const contractId = entity.contract_id;
 
           // A contract the transaction created has no state before it
           if (createdContractIds.includes(contractId!)) return;
@@ -900,14 +893,14 @@ export class DebugImpl implements Debug {
           // Add contract data to result
           result[evmAddress] = {
             balance: numberTo0x(tinybarsToWeibars(balanceResponse!.balances[0]?.balance ?? 0) ?? 0),
-            nonce: entityObject.entity.nonce!,
-            code: entityObject.entity.runtime_bytecode!,
+            nonce: entity.nonce!,
+            code: entity.runtime_bytecode!,
             storage: storageFromStateChanges(stateChanges, contractId!),
           };
-        } else if (entityObject.type === constants.TYPE_ACCOUNT) {
+        } else if (accountEntity.type === constants.TYPE_ACCOUNT) {
           result[evmAddress] = {
-            balance: numberTo0x(tinybarsToWeibars(entityObject.entity.balance?.balance ?? 0) ?? 0),
-            nonce: entityObject.entity.ethereum_nonce!,
+            balance: numberTo0x(tinybarsToWeibars(entity.balance?.balance ?? 0) ?? 0),
+            nonce: entity.ethereum_nonce!,
             code: '0x',
             storage: {},
           };
@@ -915,12 +908,39 @@ export class DebugImpl implements Debug {
       }),
     );
 
-    // resolveEntityType turns an abort into null and the entity is skipped, so don't cache a partial prestate.
+    // A lookup of an abandoned request can end as not found, so don't cache a partial prestate.
     throwIfRequestAborted(requestDetails);
 
     // Cache the result before returning
     await this.cacheService.set(cacheKey, result, this.prestateFromContractState.name);
     return result;
+  }
+
+  /**
+   * Looks up the contract or account behind an address of an action, at the action's timestamp.
+   *
+   * The action gives the type, so one lookup is enough. A failed lookup throws; it is not treated as not found.
+   *
+   * @private
+   * @param action - The address, its type (`caller_type` or `recipient_type`) and the action's timestamp.
+   * @param {RequestDetails} requestDetails - Details for request tracking and logging.
+   * @returns {Promise<IMirrorNodeEntity | null>} The entity, or null when it is not found or is of another type.
+   */
+  private async getEntityOfAction(
+    action: { address: string; type: string; timestamp: string },
+    requestDetails: RequestDetails,
+  ): Promise<IMirrorNodeEntity | null> {
+    if (action.type === constants.TYPE_CONTRACT) {
+      return this.mirrorNodeClient.getContract(action.address, requestDetails, 1, action.timestamp);
+    }
+
+    if (action.type === constants.TYPE_ACCOUNT) {
+      const params = { timestamp: action.timestamp, transactions: false };
+
+      return this.mirrorNodeClient.getAccount(action.address, requestDetails, params, 1);
+    }
+
+    return null;
   }
 
   /**
