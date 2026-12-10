@@ -912,41 +912,36 @@ describe('@debug API Acceptance Tests', function () {
         });
       });
 
-      // Touched slots need mirror node v0.165.0 with `hiero.mirror.web3.api.prestate.enabled`. Without it the
-      // relay falls back to the contract's full storage, so probe the endpoint directly and skip when it is off.
+      // With the prestate endpoint off, the relay builds the storage from the transaction's state changes, so the
+      // touched slots are returned either way.
       describe('touched storage slots', () => {
         const COUNTER_SLOT = '0x0000000000000000000000000000000000000000000000000000000000000000';
         const SALT_SLOT = '0x0000000000000000000000000000000000000000000000000000000000000001';
 
         let updateCounterTxHash: string;
-        let prestateEndpointUnavailable = false;
+        let updateCounterBlockNumber: string;
+        let updateCounterBlockHash: string;
+        let counterBefore: string;
+
+        const expectOnlyTheCounterSlot = (prestate: EntityTraceStateMap): void => {
+          const deployerState = prestate[deployerContractAddress.toLowerCase()];
+
+          expect(deployerState).to.exist;
+          expect(deployerState.storage).to.deep.equal({ [COUNTER_SLOT]: counterBefore });
+          expect(deployerState.storage).to.not.have.property(SALT_SLOT);
+        };
 
         before(async function () {
-          // `counter` lives in slot 0 and holds 1, so the write survives the mirror node's zero value filter,
-          // while `salt` and `salt2` stay untouched.
+          counterBefore = await relay.call('eth_getStorageAt', [deployerContractAddress, COUNTER_SLOT, 'latest']);
+
+          // `counter` lives in slot 0, while `salt` and `salt2` stay untouched.
           const updateCounter = deployerContract.getFunction('updateCounter');
           const updateCounterTx = await updateCounter(7);
+          const receipt = await relay.pollForValidTransactionReceipt(updateCounterTx.hash);
 
-          await relay.pollForValidTransactionReceipt(updateCounterTx.hash);
           updateCounterTxHash = updateCounterTx.hash;
-
-          try {
-            await mirrorNode.get(`/contracts/results/${updateCounterTxHash}/prestate?code=true&storage=true`);
-          } catch (error) {
-            const status = (error as { response?: { status?: number } }).response?.status;
-
-            if (status === 404 || status === 501) {
-              prestateEndpointUnavailable = true;
-            } else {
-              throw error;
-            }
-          }
-        });
-
-        beforeEach(function () {
-          if (prestateEndpointUnavailable) {
-            this.skip();
-          }
+          updateCounterBlockNumber = receipt.blockNumber;
+          updateCounterBlockHash = receipt.blockHash;
         });
 
         it('@release should return only the slots the transaction touched', async function () {
@@ -955,11 +950,31 @@ describe('@debug API Acceptance Tests', function () {
             TRACER_CONFIGS.PRESTATE_TRACER,
           ]);
 
-          const deployerState = result[deployerContractAddress.toLowerCase()];
+          expectOnlyTheCounterSlot(result);
+        });
 
-          expect(deployerState).to.exist;
-          expect(Object.keys(deployerState.storage)).to.deep.equal([COUNTER_SLOT]);
-          expect(deployerState.storage).to.not.have.property(SALT_SLOT);
+        it('@release should return only the touched slots when tracing a block by number', async function () {
+          const blockTraces = await relay.call(DEBUG_TRACE_BLOCK_BY_NUMBER, [
+            updateCounterBlockNumber,
+            TRACER_CONFIGS.PRESTATE_TRACER,
+          ]);
+
+          const txTrace = blockTraces.find((trace: TraceBlockTxResult) => trace.txHash === updateCounterTxHash);
+
+          expect(txTrace).to.exist;
+          expectOnlyTheCounterSlot(txTrace.result);
+        });
+
+        it('@release should return only the touched slots when tracing a block by hash', async function () {
+          const blockTraces = await relay.call(DEBUG_TRACE_BLOCK_BY_HASH, [
+            updateCounterBlockHash,
+            TRACER_CONFIGS.PRESTATE_TRACER,
+          ]);
+
+          const txTrace = blockTraces.find((trace: TraceBlockTxResult) => trace.txHash === updateCounterTxHash);
+
+          expect(txTrace).to.exist;
+          expectOnlyTheCounterSlot(txTrace.result);
         });
       });
 
