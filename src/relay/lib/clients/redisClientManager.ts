@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { subscribe } from 'node:diagnostics_channel';
+
 import { type Logger } from 'pino';
-import { createClient, type RedisClientType } from 'redis';
+import { type Counter } from 'prom-client';
+import { CHANNELS, createClient, type RedisClientType, TimeoutError } from 'redis';
 
 import { ConfigService } from '../../../config-service/services';
+import { METRICS, MetricsFactory } from '../../../metrics';
 import { redactUrlCredentials, RedisCacheError } from '../errors/RedisCacheError';
+import { RegistryFactory } from '../factories/registryFactory';
 
 export class RedisClientManager {
   private static client: RedisClientType;
   private static connected: boolean = false;
+  private static commandTimeoutCounter?: Counter;
 
   public static isRedisEnabled(): boolean {
     return ConfigService.get('REDIS_ENABLED') && !!ConfigService.get('REDIS_URL');
@@ -43,6 +49,17 @@ export class RedisClientManager {
         socket: { reconnectStrategy: (retries) => retries * ConfigService.get('REDIS_RECONNECT_DELAY_MS') },
         commandOptions: { timeout: ConfigService.get('REDIS_COMMAND_TIMEOUT_MS') },
       });
+
+      if (!this.commandTimeoutCounter) {
+        subscribe(`tracing:${CHANNELS.TRACE_COMMAND}:error`, (context) => {
+          if ((context as { error?: unknown }).error instanceof TimeoutError) {
+            this.commandTimeoutCounter?.inc();
+          }
+        });
+      }
+      this.commandTimeoutCounter = new MetricsFactory(RegistryFactory.getInstance()).counter(
+        METRICS.redis.commandTimeouts,
+      );
 
       this.client.on('ready', () => {
         logger.info(`Redis client connected to ${redactUrlCredentials(url)}`);
