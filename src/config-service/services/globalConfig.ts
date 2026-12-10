@@ -186,6 +186,14 @@ const _CONFIG = {
     required: false,
     defaultValue: false,
   },
+  DEBUG_TRACE_BLOCK_PRESTATE_CONCURRENCY: {
+    type: 'number',
+    required: false,
+    defaultValue: 50,
+    validation: (value: number) =>
+      (Number.isInteger(value) && value >= 1) ||
+      'DEBUG_TRACE_BLOCK_PRESTATE_CONCURRENCY must be an integer of 1 or greater.',
+  },
   DEFAULT_RATE_LIMIT: {
     type: 'number',
     required: false,

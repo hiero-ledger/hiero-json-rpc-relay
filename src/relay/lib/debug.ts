@@ -65,6 +65,7 @@ import type {
   MirrorNodeContractResultDetails,
   MirrorNodeContractResultStateChange,
 } from './types/mirrorNode';
+import { ConcurrencyLimiter } from './utils/concurrencyLimiter';
 import {
   applyPrestateDiffConfig,
   applyPrestateTracerConfig,
@@ -72,7 +73,7 @@ import {
   mapPrestateResponse,
   storageFromStateChanges,
 } from './utils/prestate';
-import { isRequestAbortedError, throwIfRequestAborted } from './utils/requestAbort';
+import { getRequestAbortSignal, isRequestAbortedError, throwIfRequestAborted } from './utils/requestAbort';
 import { rpcParamValidationRules } from './validators';
 
 /**
@@ -1418,16 +1419,25 @@ export class DebugImpl implements Debug {
       }
 
       if (tracer === TracerType.PrestateTracer) {
+        const limiter = new ConcurrencyLimiter(() => ConfigService.get('DEBUG_TRACE_BLOCK_PRESTATE_CONCURRENCY'));
+        const abortSignal = getRequestAbortSignal(requestDetails);
+
         return await Promise.all(
           transactionHashes.map(async (txHash) => {
-            const prestate = await this.prestateFromContractState(
-              txHash,
-              requestDetails,
-              preFetchedData.txHashMap[txHash]?.actions,
-              preFetchedData.txHashMap[txHash]?.contractResult,
-            );
+            const release = await limiter.acquire(abortSignal);
 
-            return { txHash, result: applyPrestateTracerConfig(prestate, tracerConfig as IPrestateTracerConfig) };
+            try {
+              const prestate = await this.prestateFromContractState(
+                txHash,
+                requestDetails,
+                preFetchedData.txHashMap[txHash]?.actions,
+                preFetchedData.txHashMap[txHash]?.contractResult,
+              );
+
+              return { txHash, result: applyPrestateTracerConfig(prestate, tracerConfig as IPrestateTracerConfig) };
+            } finally {
+              release();
+            }
           }),
         );
       }

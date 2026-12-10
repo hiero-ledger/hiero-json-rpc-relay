@@ -1892,6 +1892,146 @@ describe('Debug API Test Suite', async function () {
           expect(result[2]).to.deep.equal({ txHash: contractResultWrongNonce.hash, result: {} });
         });
 
+        describe('concurrency limit', async function () {
+          const limit = 3;
+          const markerAddress = '0x00000000000000000000000000000000000004d2';
+
+          // More transactions than two rounds of the limit
+          const contractResults = Array.from({ length: limit * 2 + 5 }, (_, index) => ({
+            ...contractResult1,
+            hash: `0x${index.toString(16).padStart(64, '0')}`,
+          }));
+
+          const waitForNextTick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+          withOverriddenEnvsInMochaTest({ DEBUG_TRACE_BLOCK_PRESTATE_CONCURRENCY: limit }, () => {
+            beforeEach(() => {
+              sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves(contractResults);
+              sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
+            });
+
+            it('should trace no more transactions at once than the limit', async function () {
+              let inFlight = 0;
+              let maxInFlight = 0;
+
+              sinon.stub(debugService, 'prestateFromContractState').callsFake(async () => {
+                inFlight++;
+                maxInFlight = Math.max(maxInFlight, inFlight);
+
+                await waitForNextTick();
+
+                inFlight--;
+
+                return {};
+              });
+
+              await debugService.traceBlockByNumber(blockNumber, { tracer: TracerType.PrestateTracer }, requestDetails);
+
+              expect(maxInFlight).to.equal(limit);
+            });
+
+            it('should return every transaction in block order', async function () {
+              // The transaction hash is returned as the balance, to tell the results apart
+              sinon.stub(debugService, 'prestateFromContractState').callsFake(async (txHash) => {
+                await waitForNextTick();
+
+                return { [markerAddress]: { balance: txHash, nonce: 0, code: '0x', storage: {} } };
+              });
+
+              const result = await debugService.traceBlockByNumber(
+                blockNumber,
+                { tracer: TracerType.PrestateTracer },
+                requestDetails,
+              );
+
+              const expected = contractResults.map(({ hash }) => ({
+                txHash: hash,
+                result: { [markerAddress]: { balance: hash, nonce: 0, code: '0x', storage: {} } },
+              }));
+
+              expect(result).to.deep.equal(expected);
+            });
+
+            it('should not start the waiting transactions when the request is abandoned', async function () {
+              const abortError = new Error('The request was abandoned');
+              const controller = new AbortController();
+              const abandonedRequestDetails = new RequestDetails({
+                requestId: 'debugTest',
+                ipAddress: '0.0.0.0',
+                abortSignal: controller.signal,
+              });
+
+              const prestateStub = sinon.stub(debugService, 'prestateFromContractState').callsFake(async () => {
+                controller.abort(abortError);
+
+                await waitForNextTick();
+
+                return {};
+              });
+
+              await expect(
+                debugService.traceBlockByNumber(
+                  blockNumber,
+                  { tracer: TracerType.PrestateTracer },
+                  abandonedRequestDetails,
+                ),
+              ).to.be.rejected;
+
+              expect(prestateStub.callCount).to.equal(limit);
+            });
+
+            it('should give the permit back when a transaction fails', async function () {
+              const failingHash = contractResults[0].hash;
+              const prestateStub = sinon.stub(debugService, 'prestateFromContractState').callsFake(async (txHash) => {
+                await waitForNextTick();
+
+                if (txHash === failingHash) {
+                  throw new Error('Failed to trace the transaction');
+                }
+
+                return {};
+              });
+
+              await expect(
+                debugService.traceBlockByNumber(blockNumber, { tracer: TracerType.PrestateTracer }, requestDetails),
+              ).to.be.rejected;
+
+              // The rest still gets a permit, so none is left waiting forever
+              for (let tick = 0; tick < 20 && prestateStub.callCount < contractResults.length; tick++) {
+                await waitForNextTick();
+              }
+
+              expect(prestateStub.callCount).to.equal(contractResults.length);
+            });
+          });
+
+          it('should trace 50 transactions at once by default', async function () {
+            const manyContractResults = Array.from({ length: 60 }, (_, index) => ({
+              ...contractResult1,
+              hash: `0x${index.toString(16).padStart(64, '0')}`,
+            }));
+            let inFlight = 0;
+            let maxInFlight = 0;
+
+            sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves(manyContractResults);
+            sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
+            sinon.stub(debugService, 'prestateFromContractState').callsFake(async () => {
+              inFlight++;
+              maxInFlight = Math.max(maxInFlight, inFlight);
+
+              await waitForNextTick();
+
+              inFlight--;
+
+              return {};
+            });
+
+            await debugService.traceBlockByNumber(blockNumber, { tracer: TracerType.PrestateTracer }, requestDetails);
+
+            expect(maxInFlight).to.equal(50);
+          });
+        });
+
         it('should fail the block trace when an account lookup of one transaction fails', async function () {
           const balanceError = new Error('Failed to fetch the balance');
           const contractAddress = '0x0000000000000000000000000000000000000409';
