@@ -665,13 +665,13 @@ deleted appears in `pre` only.
 
 ##### Hedera specifics
 
-- **Touched slots require mirror node v0.167.0 with `hiero.mirror.web3.api.prestate.enabled`.** Without it the relay
-  falls back to reporting the contract's full storage at the transaction's timestamp, which is correct state but not a
-  statement about what the transaction accessed.
-- **A slot whose value was zero before the transaction is omitted**, including the first write to a slot. Absence from
-  `storage` therefore does not distinguish "untouched" from "was zero".
-- **`debug_traceBlockByNumber` and `debug_traceBlockByHash` always report full storage**, even where the single
-  transaction endpoint reports touched slots.
+- **`storage` holds only the touched slots on every network.** `debug_traceTransaction` reads them from the mirror
+  node prestate endpoint (mirror node v0.167.0 with `hiero.mirror.web3.api.prestate.enabled`). Where the endpoint is
+  disabled, and in `debug_traceBlockByNumber` and `debug_traceBlockByHash`, the relay builds them from the state
+  changes of the transaction.
+- **A slot whose value was zero before the transaction is returned with a zero value**, including the first write to
+  a slot.
+- **A contract created by the transaction is not in the result**, since it has no state before the transaction.
 - **`includeEmpty` defaults to `true`**, unlike geth, so `diffMode` is also accepted together with
   `includeEmpty: true`, which geth rejects.
 - **`onlyTopCall` is accepted and ignored**, as in geth, whose prestate tracer has no such option.
