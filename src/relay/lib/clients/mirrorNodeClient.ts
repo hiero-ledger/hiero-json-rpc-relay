@@ -51,7 +51,6 @@ import type {
   ContractAction,
   IAccountBalancesPage,
   IAccountInfo,
-  IContractStateEntry,
   IContractStatePage,
   IMirrorNodeContract,
   IMirrorNodeEntity,
@@ -2374,33 +2373,6 @@ export class MirrorNodeClient {
       : {};
     const limitOrderParams: ILimitOrderParams = this.getLimitOrderQueryParam(limit, 'desc');
     return this.getContractResultsByAddress(address, requestDetails, contractResultsParams, limitOrderParams);
-  }
-
-  public async getContractState(
-    address: string,
-    requestDetails: RequestDetails,
-    timestamp?: string,
-  ): Promise<IContractStateEntry[]> {
-    const limitOrderParams: ILimitOrderParams = this.getLimitOrderQueryParam(
-      ConfigService.get('MIRROR_NODE_LIMIT_PARAM'),
-      constants.ORDER.DESC,
-    );
-    const queryParamObject = {};
-
-    this.setQueryParam(queryParamObject, 'timestamp', timestamp);
-    this.setLimitOrderParams(queryParamObject, limitOrderParams);
-    const queryParams = this.getQueryParams(queryParamObject);
-    const apiEndpoint = MirrorNodeClient.CONTRACT_ADDRESS_STATE_ENDPOINT.replace(
-      MirrorNodeClient.ADDRESS_PLACEHOLDER,
-      address,
-    );
-
-    return this.getPaginatedResults(
-      `${apiEndpoint}${queryParams}`,
-      MirrorNodeClient.CONTRACT_ADDRESS_STATE_ENDPOINT,
-      'state',
-      requestDetails,
-    );
   }
 
   public async getContractStateByAddressAndSlot(
