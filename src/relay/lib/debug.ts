@@ -59,17 +59,21 @@ import type {
 } from './types';
 import type {
   ContractAction,
+  IMirrorNodeEntity,
   MirrorNodeBlock,
   MirrorNodeContractResult,
   MirrorNodeContractResultDetails,
+  MirrorNodeContractResultStateChange,
 } from './types/mirrorNode';
+import { ConcurrencyLimiter } from './utils/concurrencyLimiter';
 import {
   applyPrestateDiffConfig,
   applyPrestateTracerConfig,
   mapPrestateDiffResponse,
   mapPrestateResponse,
+  storageFromStateChanges,
 } from './utils/prestate';
-import { isRequestAbortedError, throwIfRequestAborted } from './utils/requestAbort';
+import { getRequestAbortSignal, isRequestAbortedError, throwIfRequestAborted } from './utils/requestAbort';
 import { rpcParamValidationRules } from './validators';
 
 /**
@@ -780,17 +784,17 @@ export class DebugImpl implements Debug {
   }
 
   /**
-   * Rebuilds the pre-state of a transaction out of the actions and the contract state endpoints.
+   * Rebuilds the pre-state of a transaction out of its actions, its state changes and the account lookups.
    *
-   * The storage it returns is the contract's FULL storage at the transaction's timestamp, not only the
-   * slots the transaction touched. It stays as the fallback for as long as the mirror node
-   * prestate endpoint is disabled, and serves the block tracers, which cannot afford one throttled
-   * endpoint call per transaction.
+   * The storage it returns holds only the slots the transaction touched, taken from the state changes of its
+   * contract result. It stays as the fallback for as long as the mirror node prestate endpoint is disabled, and
+   * serves the block tracers, which cannot afford one throttled endpoint call per transaction.
    *
    * @async
    * @param {string} transactionHash - The hash of the transaction to trace.
    * @param {RequestDetails} requestDetails - Details for request tracking and logging.
    * @param {ContractAction[]} preFetchedActionsResponse - Optional pre-fetched actions data.
+   * @param {MirrorNodeContractResult} preFetchedContractResult - Optional pre-fetched contract result.
    * @returns {Promise<object>} A Promise that resolves to an object containing the pre-state information.
    *                           The object keys are EVM addresses, and values contain balance, nonce, code, and storage data.
    * @throws {Error} Throws a RESOURCE_NOT_FOUND error if contract results cannot be retrieved.
@@ -862,73 +866,50 @@ export class DebugImpl implements Debug {
     const accountEntities = Array.from(addressMap.values());
     if (accountEntities.length === 0) return {};
 
+    const stateChanges = await this.getStateChanges(transactionHash, transactionsResponse, requestDetails);
+    const createdContractIds = transactionsResponse?.created_contract_ids ?? [];
     const result: EntityTraceStateMap = {};
 
     await Promise.all(
       accountEntities.map(async (accountEntity) => {
-        try {
-          // Resolve entity type (contract or account)
-          const entityObject = await this.mirrorNodeClient.resolveEntityType(
-            accountEntity.address,
-            DebugImpl.debugTraceTransaction,
+        const entity = await this.getEntityOfAction(accountEntity, requestDetails);
+
+        if (!entity?.evm_address) return;
+
+        const evmAddress = entity.evm_address;
+
+        // Process based on entity type
+        if (accountEntity.type === constants.TYPE_CONTRACT) {
+          const contractId = entity.contract_id;
+
+          // A contract the transaction created has no state before it
+          if (createdContractIds.includes(contractId!)) return;
+
+          const balanceResponse = await this.mirrorNodeClient.getBalanceAtTimestamp(
+            contractId!,
             requestDetails,
-            [accountEntity.type],
-            1,
             accountEntity.timestamp,
           );
 
-          if (!entityObject || !entityObject.entity?.evm_address) return;
-
-          const evmAddress = entityObject.entity.evm_address;
-
-          // Process based on entity type
-          if (entityObject.type === constants.TYPE_CONTRACT) {
-            const contractId = entityObject.entity.contract_id;
-
-            // Fetch balance and state concurrently
-            const [balanceResponse, stateResponse] = await Promise.all([
-              this.mirrorNodeClient.getBalanceAtTimestamp(contractId!, requestDetails, accountEntity.timestamp),
-              this.mirrorNodeClient.getContractState(contractId!, requestDetails, accountEntity.timestamp),
-            ]);
-
-            // Build storage map from state items
-            const storageMap = stateResponse.reduce(
-              (map: Record<string, string>, stateItem: { slot: string; value: string }) => {
-                map[stateItem.slot] = stateItem.value;
-                return map;
-              },
-              {},
-            );
-
-            // Add contract data to result
-            result[evmAddress] = {
-              balance: numberTo0x(tinybarsToWeibars(balanceResponse!.balances[0]?.balance ?? 0) ?? 0),
-              nonce: entityObject.entity.nonce!,
-              code: entityObject.entity.runtime_bytecode!,
-              storage: storageMap,
-            };
-          } else if (entityObject.type === constants.TYPE_ACCOUNT) {
-            result[evmAddress] = {
-              balance: numberTo0x(tinybarsToWeibars(entityObject.entity.balance?.balance ?? 0) ?? 0),
-              nonce: entityObject.entity.ethereum_nonce!,
-              code: '0x',
-              storage: {},
-            };
-          }
-        } catch (error) {
-          if (isRequestAbortedError(error)) throw error;
-
-          this.logger.error(
-            `Error processing entity %s for transaction %s: %s`,
-            accountEntity.address,
-            transactionHash,
-            error,
-          );
+          // Add contract data to result
+          result[evmAddress] = {
+            balance: numberTo0x(tinybarsToWeibars(balanceResponse!.balances[0]?.balance ?? 0) ?? 0),
+            nonce: entity.nonce!,
+            code: entity.runtime_bytecode!,
+            storage: storageFromStateChanges(stateChanges, contractId!),
+          };
+        } else if (accountEntity.type === constants.TYPE_ACCOUNT) {
+          result[evmAddress] = {
+            balance: numberTo0x(tinybarsToWeibars(entity.balance?.balance ?? 0) ?? 0),
+            nonce: entity.ethereum_nonce!,
+            code: '0x',
+            storage: {},
+          };
         }
       }),
     );
 
-    // resolveEntityType turns an abort into null and the entity is skipped, so don't cache a partial prestate.
+    // A lookup of an abandoned request can end as not found, so don't cache a partial prestate.
     throwIfRequestAborted(requestDetails);
 
     // Cache the result before returning
@@ -937,9 +918,64 @@ export class DebugImpl implements Debug {
   }
 
   /**
+   * Looks up the contract or account behind an address of an action, at the action's timestamp.
+   *
+   * The action gives the type, so one lookup is enough. A failed lookup throws; it is not treated as not found.
+   *
+   * @private
+   * @param action - The address, its type (`caller_type` or `recipient_type`) and the action's timestamp.
+   * @param {RequestDetails} requestDetails - Details for request tracking and logging.
+   * @returns {Promise<IMirrorNodeEntity | null>} The entity, or null when it is not found or is of another type.
+   */
+  private async getEntityOfAction(
+    action: { address: string; type: string; timestamp: string },
+    requestDetails: RequestDetails,
+  ): Promise<IMirrorNodeEntity | null> {
+    if (action.type === constants.TYPE_CONTRACT) {
+      return this.mirrorNodeClient.getContract(action.address, requestDetails, 1, action.timestamp);
+    }
+
+    if (action.type === constants.TYPE_ACCOUNT) {
+      const params = { timestamp: action.timestamp, transactions: false };
+
+      return this.mirrorNodeClient.getAccount(action.address, requestDetails, params, 1);
+    }
+
+    return null;
+  }
+
+  /**
+   * Returns the slots a transaction read or wrote, with their values before the transaction.
+   *
+   * A contract result from a block's list has no state changes, so the transaction's own result is fetched.
+   *
+   * @private
+   * @param {string} transactionHash - The hash of the transaction.
+   * @param contractResult - The contract result already fetched for the transaction, if any.
+   * @param {RequestDetails} requestDetails - Details for request tracking and logging.
+   * @returns {Promise<MirrorNodeContractResultStateChange[]>} The state changes, empty when there are none.
+   */
+  private async getStateChanges(
+    transactionHash: string,
+    contractResult: MirrorNodeContractResult | MirrorNodeContractResultDetails | null | undefined,
+    requestDetails: RequestDetails,
+  ): Promise<MirrorNodeContractResultStateChange[]> {
+    if (contractResult && 'state_changes' in contractResult) {
+      return contractResult.state_changes ?? [];
+    }
+
+    const contractResultDetails =
+      await this.mirrorNodeClient.getContractResultWithRetry<MirrorNodeContractResultDetails | null>(
+        this.mirrorNodeClient.getContractResult.name,
+        [transactionHash, requestDetails],
+      );
+
+    return contractResultDetails?.state_changes ?? [];
+  }
+
+  /**
    * Reads a transaction's prestate from the mirror node prestate endpoint, cached per request.
    *
-   * Unlike {@link prestateFromContractState}, the storage it returns holds only the slots the transaction touched.
    * The endpoint is gated behind `hiero.mirror.web3.api.prestate.enabled` and answers 501 wherever that flag is off,
    * which is remembered for fifteen minutes. The caller decides what a failure means: prestate mode falls back,
    * diff mode cannot.
@@ -1383,16 +1419,25 @@ export class DebugImpl implements Debug {
       }
 
       if (tracer === TracerType.PrestateTracer) {
+        const limiter = new ConcurrencyLimiter(() => ConfigService.get('DEBUG_TRACE_BLOCK_PRESTATE_CONCURRENCY'));
+        const abortSignal = getRequestAbortSignal(requestDetails);
+
         return await Promise.all(
           transactionHashes.map(async (txHash) => {
-            const prestate = await this.prestateFromContractState(
-              txHash,
-              requestDetails,
-              preFetchedData.txHashMap[txHash]?.actions,
-              preFetchedData.txHashMap[txHash]?.contractResult,
-            );
+            const release = await limiter.acquire(abortSignal);
 
-            return { txHash, result: applyPrestateTracerConfig(prestate, tracerConfig as IPrestateTracerConfig) };
+            try {
+              const prestate = await this.prestateFromContractState(
+                txHash,
+                requestDetails,
+                preFetchedData.txHashMap[txHash]?.actions,
+                preFetchedData.txHashMap[txHash]?.contractResult,
+              );
+
+              return { txHash, result: applyPrestateTracerConfig(prestate, tracerConfig as IPrestateTracerConfig) };
+            } finally {
+              release();
+            }
           }),
         );
       }
