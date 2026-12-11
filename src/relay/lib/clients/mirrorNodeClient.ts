@@ -88,6 +88,7 @@ type MirrorCounterName =
   | 'timeoutRetries'
   | 'logSliceFailures'
   | 'logSequentialFallbacks'
+  | 'logAddressFetches'
   | 'blockRangeCacheWrites'
   | 'blockCacheHits';
 
@@ -590,6 +591,7 @@ export class MirrorNodeClient {
       timeoutRetries: metricsFactory.counter(METRICS.mirrorNode.timeoutRetries),
       logSliceFailures: metricsFactory.counter(METRICS.mirrorNode.logSliceFailures),
       logSequentialFallbacks: metricsFactory.counter(METRICS.mirrorNode.logSequentialFallbacks),
+      logAddressFetches: metricsFactory.counter(METRICS.mirrorNode.logAddressFetches),
       blockRangeCacheWrites: metricsFactory.counter(METRICS.mirrorNode.blockRangeCacheWrites),
       blockCacheHits: metricsFactory.counter(METRICS.mirrorNode.blockCacheHits),
     };
@@ -2167,7 +2169,8 @@ export class MirrorNodeClient {
    * Core implementation for fetching contract logs with optional parallel timestamp slicing.
    * Shared by both generic and address-specific log retrieval methods to eliminate duplication.
    *
-   * Attempts timestamp slicing when sliceCount > 1 and timestamp range is provided.
+   * Attempts timestamp slicing when sliceCount > 1 and timestamp range is provided. An address is sliced only when
+   * its first page has a next link; otherwise that page is the result.
    * Falls back to sequential pagination when slicing is not applicable, the range cannot be split, or a slice
    * reached its page cap. Any other error from the slices is thrown to the caller.
    *
@@ -2192,9 +2195,30 @@ export class MirrorNodeClient {
     limits?: ILogsSizeLimits,
   ): Promise<MirrorNodeContractLog[]> {
     const timestampRange = contractLogsResultsParams?.timestamp;
+    const isSliced = Boolean(timestampRange) && sliceCount > 1;
+    const isAddressFetch = pathLabel === MirrorNodeClient.GET_CONTRACT_RESULT_LOGS_BY_ADDRESS_ENDPOINT;
+
+    // The slice count is sized for the whole range, and one address rarely has more than a page of it.
+    if (isSliced && isAddressFetch) {
+      const firstPage = await this.fetchFirstLogsPage(
+        apiEndpoint,
+        pathLabel,
+        requestDetails,
+        callLimiter,
+        contractLogsResultsParams,
+        limitOrderParams,
+        limits,
+      );
+
+      this.incrementMirrorCounter('logAddressFetches', firstPage.hasNextPage ? 'sliced' : 'first_page');
+
+      if (!firstPage.hasNextPage) {
+        return firstPage.logs;
+      }
+    }
 
     // Attempt parallel timestamp slicing when applicable
-    if (timestampRange && sliceCount > 1) {
+    if (isSliced) {
       const slicesLimits: ILogsSizeLimits | undefined = limits && {
         ...limits,
         budget: limits.budget.createChild(),
@@ -2261,6 +2285,66 @@ export class MirrorNodeClient {
         this.getMirrorNodeRequestRetryCount(),
         limits,
       );
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Fetches the first page of the logs of an address over its whole timestamp range, without slicing.
+   *
+   * A page without a next link holds every log of the address in the range. A page with a next link is dropped,
+   * and none of its bytes are charged to the size limits: the caller fetches the range again in slices.
+   *
+   * @param apiEndpoint - API endpoint of the address
+   * @param pathLabel - Template path for error handling categorization
+   * @param requestDetails - Request details for logging and tracking
+   * @param callLimiter - Limiter of the log retrieval; the page holds one of its permits
+   * @param contractLogsResultsParams - Query parameters for contract logs results
+   * @param limitOrderParams - Pagination limit and ordering parameters
+   * @param limits - Optional size limits of the `eth_getLogs` call the logs are fetched for
+   * @returns The mature logs of the page, and whether the address has more logs than the page holds
+   */
+  private async fetchFirstLogsPage(
+    apiEndpoint: string,
+    pathLabel: string,
+    requestDetails: RequestDetails,
+    callLimiter: ConcurrencyLimiter,
+    contractLogsResultsParams?: IContractLogsResultsParams,
+    limitOrderParams?: ILimitOrderParams,
+    limits?: ILogsSizeLimits,
+  ): Promise<{ logs: MirrorNodeContractLog[]; hasNextPage: boolean }> {
+    const queryParams = this.prepareLogsParams(contractLogsResultsParams, limitOrderParams);
+    let hasNextPage = false;
+
+    const release = await this.acquireLogsCallPermit(callLimiter, pathLabel, getRequestAbortSignal(requestDetails));
+    try {
+      const logs = await this.fetchLogsWithImmatureRetry(
+        async (options) => {
+          const response = await this.get<Record<string, MirrorNodeContractLog[]> & { links?: IMirrorNodeLinks }>(
+            `${apiEndpoint}${queryParams}`,
+            pathLabel,
+            requestDetails,
+            undefined,
+            options?.maxPageBytes,
+          );
+
+          hasNextPage = Boolean(response?.links?.next);
+          if (hasNextPage) {
+            return [];
+          }
+
+          const page = response?.[MirrorNodeClient.CONTRACT_RESULT_LOGS_PROPERTY] ?? [];
+          options?.onPage?.(page);
+
+          return page;
+        },
+        requestDetails,
+        this.getMirrorNodeRequestRetryCount(),
+        limits,
+      );
+
+      return { logs, hasNextPage };
     } finally {
       release();
     }
