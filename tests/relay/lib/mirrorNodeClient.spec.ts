@@ -1757,6 +1757,27 @@ describe('MirrorNodeClient', async function () {
       transaction_index: 3,
     });
 
+    const NEXT_LINK = `/api/v1/contracts/${testAddress}/results/logs?limit=100&timestamp=gt:1707944548.000000001`;
+
+    // only the first page requests the original range; every slice has its own bounds
+    const isWholeRange = (url: string): boolean =>
+      url.includes(validTimestampRange[0]) && url.includes(validTimestampRange[1]);
+
+    const requestUrls = (): string[] => mock.history.get.map((req) => decodeURIComponent(req.url || ''));
+
+    const sliceUrls = (): string[] => requestUrls().filter((url) => !isWholeRange(url));
+
+    // answers the first page with a next link, so that the address is sliced, and every slice with the given logs
+    const replyToSlices = (logsOfSlice: () => MirrorNodeContractLog[]): void => {
+      mock.onGet(/contracts\/.*\/results\/logs.*/).reply((config) => {
+        if (isWholeRange(decodeURIComponent(config.url || ''))) {
+          return [200, JSON.stringify({ logs: [], links: { next: NEXT_LINK } })];
+        }
+
+        return [200, JSON.stringify({ logs: logsOfSlice() })];
+      });
+    };
+
     it('should use sequential pagination when sliceCount=1', async () => {
       mock.onGet(/contracts\/.*\/results\/logs.*/).reply(
         200,
@@ -1782,10 +1803,7 @@ describe('MirrorNodeClient', async function () {
 
     it('should use parallel slicing when sliceCount > 1', async () => {
       let callCount = 0;
-      mock.onGet(/contracts\/.*\/results\/logs.*/).reply(() => {
-        const log = createMockLog(`1707944548.${callCount}00000000`, callCount, `0xabc${callCount++}`);
-        return [200, JSON.stringify({ logs: [log] })];
-      });
+      replyToSlices(() => [createMockLog(`1707944548.${callCount}00000000`, callCount, `0xabc${callCount++}`)]);
 
       await mirrorNodeInstance.getContractResultsLogsByAddress(
         testAddress,
@@ -1795,23 +1813,24 @@ describe('MirrorNodeClient', async function () {
         undefined,
       );
 
-      // Parallel slicing splits the range - each request should have different timestamp boundaries
-      const requestUrls = mock.history.get.map((req) => decodeURIComponent(req.url || ''));
-
       // All requests should be for the correct address
-      requestUrls.forEach((url) => expect(url).to.include(testAddress));
+      requestUrls().forEach((url) => expect(url).to.include(testAddress));
+
+      // Parallel slicing splits the range - each slice should have different timestamp boundaries
+      const slices = sliceUrls();
+      expect(slices).to.have.length(2);
 
       // First slice should start at original gte and use lt: (not lte:) for upper bound
-      expect(requestUrls[0]).to.include(validTimestampRange[0]);
-      expect(requestUrls[0]).to.match(/lt:1707944549\.\d+/);
+      expect(slices[0]).to.include(validTimestampRange[0]);
+      expect(slices[0]).to.match(/lt:1707944549\.\d+/);
 
       // Second slice should start where first ended and use lte: for final upper bound
-      expect(requestUrls[1]).to.match(/gte:1707944549\.\d+/);
-      expect(requestUrls[1]).to.include(validTimestampRange[1]);
+      expect(slices[1]).to.match(/gte:1707944549\.\d+/);
+      expect(slices[1]).to.include(validTimestampRange[1]);
 
       // Verify slices are contiguous (end of first equals start of second)
-      const firstSliceEnd = requestUrls[0].match(/lt:(\d+\.\d+)/)?.[1];
-      const secondSliceStart = requestUrls[1].match(/gte:(\d+\.\d+)/)?.[1];
+      const firstSliceEnd = slices[0].match(/lt:(\d+\.\d+)/)?.[1];
+      const secondSliceStart = slices[1].match(/gte:(\d+\.\d+)/)?.[1];
       expect(firstSliceEnd).to.equal(secondSliceStart);
     });
 
@@ -1821,10 +1840,10 @@ describe('MirrorNodeClient', async function () {
       const uniqueLog = createMockLog('1707944549.000000000', 0, '0xunique456');
 
       let callCount = 0;
-      mock.onGet(/contracts\/.*\/results\/logs.*/).reply(() => {
+      replyToSlices(() => {
         callCount++;
-        if (callCount === 1) return [200, JSON.stringify({ logs: [duplicateLog1, uniqueLog] })];
-        return [200, JSON.stringify({ logs: [duplicateLog2] })]; // Should be deduplicated
+        if (callCount === 1) return [duplicateLog1, uniqueLog];
+        return [duplicateLog2]; // Should be deduplicated
       });
 
       const result = await mirrorNodeInstance.getContractResultsLogsByAddress(
@@ -1846,12 +1865,12 @@ describe('MirrorNodeClient', async function () {
 
     it('should sort results by timestamp ascending', async () => {
       let callCount = 0;
-      mock.onGet(/contracts\/.*\/results\/logs.*/).reply(() => {
+      replyToSlices(() => {
         // Return later timestamp first, earlier second
         const ts = callCount === 0 ? '1707944549.000000000' : '1707944548.000000000';
         const hash = callCount === 0 ? '0xlater' : '0xearlier';
         callCount++;
-        return [200, JSON.stringify({ logs: [createMockLog(ts, 0, hash)] })];
+        return [createMockLog(ts, 0, hash)];
       });
 
       const result = await mirrorNodeInstance.getContractResultsLogsByAddress(
@@ -1867,12 +1886,15 @@ describe('MirrorNodeClient', async function () {
     });
 
     it('should fall back to sequential pagination when timestamp format is invalid', async () => {
-      mock.onGet(/contracts\/.*\/results\/logs.*/).reply(
-        200,
-        JSON.stringify({
-          logs: [createMockLog('1707944548.500000000', 0, '0xabc123')],
-        }),
-      );
+      const sequentialLog = createMockLog('1707944548.500000000', 0, '0xabc123');
+      let callCount = 0;
+      mock.onGet(/contracts\/.*\/results\/logs.*/).reply(() => {
+        // the first page has a next link, so the address goes on to slicing, which cannot split this range
+        const isFirstPage = callCount++ === 0;
+        const body = isFirstPage ? { logs: [], links: { next: NEXT_LINK } } : { logs: [sequentialLog] };
+
+        return [200, JSON.stringify(body)];
+      });
 
       const result = await mirrorNodeInstance.getContractResultsLogsByAddress(
         testAddress,
@@ -1883,19 +1905,20 @@ describe('MirrorNodeClient', async function () {
       );
 
       // Should still return results via sequential fallback
-      expect(result).to.have.length(1);
+      expect(result).to.deep.equal([sequentialLog]);
 
-      // Only 1 request made (sequential), not 2 (parallel slicing failed)
-      expect(mock.history.get.length).to.equal(1);
+      // The first page and the sequential fetch, and no slices (parallel slicing failed)
+      expect(mock.history.get.length).to.equal(2);
 
-      // Verify the request used the original invalid timestamps (fallback behavior)
-      const requestUrl = decodeURIComponent(mock.history.get[0].url || '');
-      expect(requestUrl).to.include('gte:invalid');
-      expect(requestUrl).to.include('lte:also-invalid');
+      // Verify both requests used the original invalid timestamps (fallback behavior)
+      requestUrls().forEach((url) => {
+        expect(url).to.include('gte:invalid');
+        expect(url).to.include('lte:also-invalid');
+      });
     });
 
     it('should return empty array when all slices return no logs', async () => {
-      mock.onGet(/contracts\/.*\/results\/logs.*/).reply(200, JSON.stringify({ logs: [] }));
+      replyToSlices(() => []);
 
       const result = await mirrorNodeInstance.getContractResultsLogsByAddress(
         testAddress,
@@ -1907,7 +1930,227 @@ describe('MirrorNodeClient', async function () {
 
       expect(result).to.be.an('array').that.is.empty;
       // Both slices should have been queried
-      expect(mock.history.get.length).to.equal(2);
+      expect(sliceUrls()).to.have.length(2);
+    });
+
+    describe('first page before slicing', () => {
+      const SLICE_COUNT = 2;
+
+      const wholeRangeRequests = (): number => requestUrls().filter(isWholeRange).length;
+
+      const sliceRequests = (): number => sliceUrls().length;
+
+      // answers the first page with the given logs and next link, and every slice with one log of its own
+      const replyToAddressLogs = (firstPageLogs: MirrorNodeContractLog[], next: string | null = null): void => {
+        let sliceLogIndex = 100;
+
+        mock.onGet(/contracts\/.*\/results\/logs.*/).reply((config) => {
+          if (isWholeRange(decodeURIComponent(config.url || ''))) {
+            return [200, JSON.stringify({ logs: firstPageLogs, links: { next } })];
+          }
+
+          const sliceLog = createMockLog(`1707944549.${sliceLogIndex}000000`, sliceLogIndex, `0xslice${sliceLogIndex}`);
+          sliceLogIndex++;
+
+          return [200, JSON.stringify({ logs: [sliceLog], links: { next: null } })];
+        });
+      };
+
+      const fetchAddressLogs = (sliceCount: number = SLICE_COUNT): Promise<MirrorNodeContractLog[]> =>
+        mirrorNodeInstance.getContractResultsLogsByAddress(
+          testAddress,
+          requestDetails,
+          sliceCount,
+          { timestamp: validTimestampRange },
+          undefined,
+        );
+
+      it('should return the first page and send no slices when the page has no next link', async () => {
+        replyToAddressLogs([
+          createMockLog('1707944548.100000000', 0, '0xfirst0'),
+          createMockLog('1707944548.200000000', 1, '0xfirst1'),
+        ]);
+
+        const result = await fetchAddressLogs();
+
+        expect(result.map((l) => l.transaction_hash)).to.deep.equal(['0xfirst0', '0xfirst1']);
+        expect(wholeRangeRequests()).to.equal(1);
+        expect(sliceRequests()).to.equal(0);
+      });
+
+      it('should return no logs and send no slices when the first page is empty', async () => {
+        replyToAddressLogs([]);
+
+        const result = await fetchAddressLogs();
+
+        expect(result).to.deep.equal([]);
+        expect(wholeRangeRequests()).to.equal(1);
+        expect(sliceRequests()).to.equal(0);
+      });
+
+      it('should slice the address and drop the first page when the page has a next link', async () => {
+        replyToAddressLogs([createMockLog('1707944548.100000000', 0, '0xfirst0')], NEXT_LINK);
+
+        const result = await fetchAddressLogs();
+
+        // one log from each slice, and not the log of the first page
+        expect(result.map((l) => l.transaction_hash)).to.deep.equal(['0xslice100', '0xslice101']);
+        expect(wholeRangeRequests()).to.equal(1);
+        expect(sliceRequests()).to.equal(SLICE_COUNT);
+      });
+
+      it('should send a single request when sliceCount=1', async () => {
+        replyToAddressLogs([createMockLog('1707944548.100000000', 0, '0xfirst0')]);
+
+        const result = await fetchAddressLogs(1);
+
+        expect(result.map((l) => l.transaction_hash)).to.deep.equal(['0xfirst0']);
+        expect(mock.history.get.length).to.equal(1);
+      });
+
+      describe('immature records', () => {
+        const matureLog = createMockLog('1707944548.100000000', 0, '0xfirst0');
+        const immatureLog = { ...matureLog, transaction_index: null, block_number: null, block_hash: '0x' };
+
+        let retryDelay: sinon.SinonStub;
+
+        beforeEach(() => {
+          retryDelay = sinon.stub(mirrorNodeInstance, 'getMirrorNodeRetryDelay').returns(1);
+        });
+
+        afterEach(() => {
+          retryDelay.restore();
+        });
+
+        it('should fetch the first page again until its records are mature', async () => {
+          let firstPages = 0;
+          mock.onGet(/contracts\/.*\/results\/logs.*/).reply(() => {
+            const logs = firstPages++ === 0 ? [immatureLog] : [matureLog];
+
+            return [200, JSON.stringify({ logs, links: { next: null } })];
+          });
+
+          const result = await fetchAddressLogs();
+
+          expect(result).to.deep.equal([matureLog]);
+          expect(wholeRangeRequests()).to.equal(2);
+          expect(sliceRequests()).to.equal(0);
+        });
+
+        it('should not wait for a first page that is dropped, since the slices fetch its records again', async () => {
+          replyToAddressLogs([immatureLog as unknown as MirrorNodeContractLog], NEXT_LINK);
+
+          const result = await fetchAddressLogs();
+
+          expect(result.map((l) => l.transaction_hash)).to.deep.equal(['0xslice100', '0xslice101']);
+          expect(wholeRangeRequests()).to.equal(1);
+          expect(sliceRequests()).to.equal(SLICE_COUNT);
+        });
+      });
+
+      describe('address fetch counter', () => {
+        // A dedicated registry, since every client built on the shared one replaces its metrics.
+        let counterRegistry: Registry;
+        let client: MirrorNodeClient;
+        let clientMock: MockAdapter;
+
+        beforeEach(() => {
+          counterRegistry = new Registry();
+          client = new MirrorNodeClient(ConfigService.get('MIRROR_NODE_URL'), logger, counterRegistry, cacheService);
+          clientMock = new MockAdapter(client.getMirrorNodeRestInstance());
+        });
+
+        afterEach(() => {
+          clientMock.restore();
+        });
+
+        // how many address fetches ended with each outcome
+        const addressFetches = async (): Promise<{ first_page: number; sliced: number }> => {
+          const metric = await counterRegistry.getSingleMetric('rpc_relay_mirror_node_log_address_fetch_count')!.get();
+          const valueOf = (outcome: string): number =>
+            metric.values.find((value) => value.labels.outcome === outcome)?.value ?? 0;
+
+          return { first_page: valueOf('first_page'), sliced: valueOf('sliced') };
+        };
+
+        // answers the first page with the given next link, and every slice with no logs
+        const replyToFirstPage = (next: string | null): void => {
+          clientMock.onGet(/contracts\/.*\/results\/logs.*/).reply((config) => {
+            const links = { next: isWholeRange(decodeURIComponent(config.url || '')) ? next : null };
+
+            return [200, JSON.stringify({ logs: [], links })];
+          });
+        };
+
+        const fetchAddress = (sliceCount: number = SLICE_COUNT): Promise<MirrorNodeContractLog[]> =>
+          client.getContractResultsLogsByAddress(testAddress, requestDetails, sliceCount, {
+            timestamp: validTimestampRange,
+          });
+
+        it('should count a fetch that ended with its first page', async () => {
+          replyToFirstPage(null);
+
+          await fetchAddress();
+
+          expect(await addressFetches()).to.deep.equal({ first_page: 1, sliced: 0 });
+        });
+
+        it('should count a fetch that went on to its slices', async () => {
+          replyToFirstPage(NEXT_LINK);
+
+          await fetchAddress();
+
+          expect(await addressFetches()).to.deep.equal({ first_page: 0, sliced: 1 });
+        });
+
+        it('should not count a fetch with sliceCount=1', async () => {
+          replyToFirstPage(null);
+
+          await fetchAddress(1);
+
+          expect(await addressFetches()).to.deep.equal({ first_page: 0, sliced: 0 });
+        });
+
+        it('should not count a fetch without an address', async () => {
+          clientMock.onGet(/contracts\/results\/logs.*/).reply(200, JSON.stringify({ logs: [] }));
+
+          await client.getContractResultsLogsWithRetry(requestDetails, SLICE_COUNT, {
+            timestamp: validTimestampRange,
+          });
+
+          expect(await addressFetches()).to.deep.equal({ first_page: 0, sliced: 0 });
+        });
+
+        it('should not count a fetch whose first page failed', async () => {
+          clientMock.onGet(/contracts\/.*\/results\/logs.*/).reply(500, JSON.stringify({ _status: { messages: [] } }));
+
+          await expect(fetchAddress()).to.be.rejected;
+
+          expect(await addressFetches()).to.deep.equal({ first_page: 0, sliced: 0 });
+        });
+      });
+
+      it('should send no slices when the request is aborted while the first page is fetched', async () => {
+        const controller = new AbortController();
+        const abortable = new RequestDetails({
+          requestId: 'aborted',
+          ipAddress: '0.0.0.0',
+          abortSignal: controller.signal,
+        });
+        mock.onGet(/contracts\/.*\/results\/logs.*/).reply(() => {
+          controller.abort();
+
+          return [200, JSON.stringify({ logs: [], links: { next: NEXT_LINK } })];
+        });
+
+        const fetch = mirrorNodeInstance.getContractResultsLogsByAddress(testAddress, abortable, SLICE_COUNT, {
+          timestamp: validTimestampRange,
+        });
+
+        await expect(fetch).to.be.rejectedWith(/aborted/i);
+        expect(wholeRangeRequests()).to.equal(1);
+        expect(sliceRequests()).to.equal(0);
+      });
     });
   });
 
@@ -3456,20 +3699,33 @@ describe('MirrorNodeClient', async function () {
         await waitUntil(() => logsLimiter().activeCount === 0 && logsLimiter().queuedCount === 0);
       });
 
+      // the first page of an address requests the whole range; a next link on it makes the address go on to its slices
+      const isFirstPageOfAddress = (url: string): boolean =>
+        /contracts\/0x/.test(url) && url.includes(range.timestamp[0]) && url.includes(range.timestamp[1]);
+      const NEXT_LINK = '/api/v1/contracts/results/logs?limit=100&timestamp=gt:1707944548.000000001';
+
       /**
        * Answers every log request only once `open` resolves, counting how many were in flight at once.
+       * With `sliceAddresses`, the first page of an address has a next link, so the address is fetched in slices.
        */
-      const holdLogRequests = (): { open: () => void; inFlight: () => number; peak: () => number } => {
+      const holdLogRequests = (
+        sliceAddresses: boolean = false,
+      ): { open: () => void; inFlight: () => number; peak: () => number } => {
         let release!: () => void;
         const gate = new Promise<void>((resolve) => (release = resolve));
         let inFlight = 0;
         let peak = 0;
         let count = 0;
-        mock.onGet(/results\/logs.*/).reply(async () => {
+        mock.onGet(/results\/logs.*/).reply(async (config) => {
           inFlight++;
           peak = Math.max(peak, inFlight);
           await gate;
           inFlight--;
+
+          if (sliceAddresses && isFirstPageOfAddress(decodeURIComponent(config.url || ''))) {
+            return [200, JSON.stringify({ logs: [], links: { next: NEXT_LINK } })];
+          }
+
           const i = count++;
           return [200, JSON.stringify({ logs: [createMockLog(`1707944548.${i}00000000`, i, `0xabc${i}`)] })];
         });
@@ -3512,7 +3768,7 @@ describe('MirrorNodeClient', async function () {
         },
         () => {
           it('should cap log requests in flight across calls, addresses and slices', async () => {
-            const held = holdLogRequests();
+            const held = holdLogRequests(true);
 
             const calls = Promise.all([
               mirrorNodeInstance.getContractResultsLogsWithRetry(requestDetails, 4, range),
@@ -3520,14 +3776,16 @@ describe('MirrorNodeClient', async function () {
               mirrorNodeInstance.getContractResultsLogsByAddress(random20BytesAddress(), requestDetails, 4, range),
             ]);
 
-            await waitUntil(() => held.inFlight() === 2 && logsLimiter().queuedCount === 10);
+            // 4 slices of the first call and the first page of each address: 2 in flight, 4 waiting
+            await waitUntil(() => held.inFlight() === 2 && logsLimiter().queuedCount === 4);
             expect(logsLimiter().activeCount).to.equal(2);
 
             held.open();
             const results = await calls;
 
             expect(results.map((logs) => logs.length)).to.deep.equal([4, 4, 4]);
-            expect(mock.history.get.length).to.equal(12);
+            // 4 slices, and a first page plus 4 slices for each address
+            expect(mock.history.get.length).to.equal(14);
             expect(held.peak()).to.equal(2);
             expect(logsLimiter().activeCount).to.equal(0);
             expect(logsLimiter().queuedCount).to.equal(0);
@@ -3577,7 +3835,8 @@ describe('MirrorNodeClient', async function () {
               2,
               range,
             );
-            await waitUntil(() => logsLimiter().queuedCount === 2);
+            // the abandoned fetch waits with the first page of its address
+            await waitUntil(() => logsLimiter().queuedCount === 1);
 
             controller.abort();
             await expect(abandoned).to.be.rejectedWith(/aborted/i);
@@ -3610,7 +3869,7 @@ describe('MirrorNodeClient', async function () {
           },
           () => {
             it('should cap the slices of one call across all of its addresses', async () => {
-              const held = holdLogRequests();
+              const held = holdLogRequests(true);
               const callLimiter = MirrorNodeClient.createLogsCallLimiter();
               const fetchAddress = (): Promise<MirrorNodeContractLog[]> =>
                 mirrorNodeInstance.getContractResultsLogsByAddress(
@@ -3624,7 +3883,8 @@ describe('MirrorNodeClient', async function () {
                 );
 
               const call = Promise.all([fetchAddress(), fetchAddress(), fetchAddress()]);
-              await waitUntil(() => held.inFlight() === 2 && callLimiter.queuedCount === 3);
+              // the first pages of two addresses are in flight, and the third address waits with its own
+              await waitUntil(() => held.inFlight() === 2 && callLimiter.queuedCount === 1);
               // the call stays within its own cap, so it leaves the rest of the shared limit unused
               expect(logsLimiter().activeCount).to.equal(2);
               expect(logsLimiter().queuedCount).to.equal(0);
@@ -3661,7 +3921,7 @@ describe('MirrorNodeClient', async function () {
             });
 
             it('should let another call start while a large call is still running', async () => {
-              const held = holdLogRequests();
+              const held = holdLogRequests(true);
               const largeCallLimiter = MirrorNodeClient.createLogsCallLimiter();
               const largeCall = Promise.all(
                 Array.from({ length: 3 }, () =>
@@ -3679,7 +3939,7 @@ describe('MirrorNodeClient', async function () {
               await waitUntil(() => held.inFlight() === 2);
 
               const otherCall = mirrorNodeInstance.getContractResultsLogsWithRetry(requestDetails, 4, range);
-              // without a per-call cap, the large call's 12 slices would hold all 4 permits and queue ahead of these
+              // without a per-call cap, the large call's requests would hold all 4 permits and queue ahead of these
               await waitUntil(() => held.inFlight() === 4);
               expect(logsLimiter().queuedCount).to.equal(0);
 
@@ -3693,6 +3953,11 @@ describe('MirrorNodeClient', async function () {
               let count = 0;
               mock.onGet(/results\/logs.*/).reply(() => {
                 const i = count++;
+                // request 0 is the first page, whose next link sends the address on to its slices
+                if (i === 0) {
+                  return [200, JSON.stringify({ logs: [], links: { next: NEXT_LINK } })];
+                }
+
                 return i === 1
                   ? [400, JSON.stringify({ _status: { messages: [{ message: 'boom' }] } })]
                   : [200, JSON.stringify({ logs: [createMockLog(`1707944548.${i}00000000`, i, `0xabc${i}`)] })];
@@ -3711,8 +3976,8 @@ describe('MirrorNodeClient', async function () {
                 ),
               ).to.be.rejectedWith(/boom/);
 
-              // the slices after the failed one are never started
-              expect(mock.history.get.length).to.be.lessThan(4);
+              // the slices after the failed one are never started: the first page and fewer than all 4 slices
+              expect(mock.history.get.length).to.be.lessThan(5);
               expect(callLimiter.activeCount).to.equal(0);
               expect(callLimiter.queuedCount).to.equal(0);
             });
@@ -3720,7 +3985,25 @@ describe('MirrorNodeClient', async function () {
             it('should record the wait for the per-call cap, counted from when the slices were ready', async () => {
               const callBefore = await limiterWaits('call');
               const globalBefore = await limiterWaits('global');
-              const held = holdLogRequests();
+              let openSlices!: () => void;
+              const gate = new Promise<void>((resolve) => (openSlices = resolve));
+              let slicesInFlight = 0;
+              let count = 0;
+
+              // the first page is answered at once with a next link, and only the slices are held
+              mock.onGet(/results\/logs.*/).reply(async (config) => {
+                if (isFirstPageOfAddress(decodeURIComponent(config.url || ''))) {
+                  return [200, JSON.stringify({ logs: [], links: { next: NEXT_LINK } })];
+                }
+
+                slicesInFlight++;
+                await gate;
+                slicesInFlight--;
+
+                const i = count++;
+                return [200, JSON.stringify({ logs: [createMockLog(`1707944548.${i}00000000`, i, `0xabc${i}`)] })];
+              });
+              openHeldRequests = openSlices;
 
               const logs = mirrorNodeInstance.getContractResultsLogsByAddress(
                 random20BytesAddress(),
@@ -3728,18 +4011,20 @@ describe('MirrorNodeClient', async function () {
                 4,
                 range,
               );
-              await waitUntil(() => held.inFlight() === 2);
+              await waitUntil(() => slicesInFlight === 2);
               await new Promise((resolve) => setTimeout(resolve, 25));
-              held.open();
+              openSlices();
               expect(await logs).to.have.length(4);
 
               const call = await limiterWaits('call');
               const global = await limiterWaits('global');
-              expect(call.count - callBefore.count).to.equal(4);
-              // the first 2 slices get a permit at once, the other 2 wait for the held ones
-              expect(call.fast - callBefore.fast).to.equal(2);
+
+              // the first page and the 4 slices
+              expect(call.count - callBefore.count).to.equal(5);
+              // the first page and the first 2 slices get a permit at once, the other 2 wait for the held ones
+              expect(call.fast - callBefore.fast).to.equal(3);
               expect(call.sum - callBefore.sum).to.be.at.least(2 * 20);
-              expect(global.count - globalBefore.count).to.equal(4);
+              expect(global.count - globalBefore.count).to.equal(5);
             });
           },
         );
@@ -3754,9 +4039,14 @@ describe('MirrorNodeClient', async function () {
             it('should record the wait for the per-address cap while the limit is disabled', async () => {
               const callBefore = await limiterWaits('call');
               const globalBefore = await limiterWaits('global');
-              mock
-                .onGet(/results\/logs.*/)
-                .reply(200, JSON.stringify({ logs: [createMockLog('1707944548.000000000', 0, '0xabc0')] }));
+              mock.onGet(/results\/logs.*/).reply((config) => {
+                // the next link on the first page sends the address on to its slices
+                if (isFirstPageOfAddress(decodeURIComponent(config.url || ''))) {
+                  return [200, JSON.stringify({ logs: [], links: { next: NEXT_LINK } })];
+                }
+
+                return [200, JSON.stringify({ logs: [createMockLog('1707944548.000000000', 0, '0xabc0')] })];
+              });
 
               await mirrorNodeInstance.getContractResultsLogsByAddress(
                 random20BytesAddress(),
@@ -3765,7 +4055,8 @@ describe('MirrorNodeClient', async function () {
                 range,
               );
 
-              expect((await limiterWaits('call')).count - callBefore.count).to.equal(4);
+              // the first page and the 4 slices
+              expect((await limiterWaits('call')).count - callBefore.count).to.equal(5);
               expect((await limiterWaits('global')).count - globalBefore.count).to.equal(0);
             });
           },
@@ -3780,7 +4071,7 @@ describe('MirrorNodeClient', async function () {
         },
         () => {
           it('should not hold back any log request when the limit is disabled', async () => {
-            const held = holdLogRequests();
+            const held = holdLogRequests(true);
 
             const calls = Promise.all([
               mirrorNodeInstance.getContractResultsLogsWithRetry(requestDetails, 4, range),
@@ -3788,7 +4079,8 @@ describe('MirrorNodeClient', async function () {
               mirrorNodeInstance.getContractResultsLogsByAddress(random20BytesAddress(), requestDetails, 4, range),
             ]);
 
-            await waitUntil(() => held.inFlight() === 12);
+            // 4 slices of the first call and the first page of each address
+            await waitUntil(() => held.inFlight() === 6);
             expect(logsLimiter().activeCount).to.equal(0);
             expect(logsLimiter().queuedCount).to.equal(0);
 

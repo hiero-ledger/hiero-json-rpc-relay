@@ -461,6 +461,20 @@ describe('TransactionPoolService Test Suite', function () {
 
       expect((await metric.get()).values[0].value).to.equal(2);
     });
+
+    it('should keep the last values and not count a storage error when the storage rejects during a scrape', async () => {
+      mockStorage.getAllTransactionCount.resolves(3);
+      mockStorage.getUniqueAddressCount.resolves(2);
+      await register.metrics();
+
+      mockStorage.getAllTransactionCount.rejects(new Error('Storage retrieval failed'));
+      mockStorage.getUniqueAddressCount.rejects(new Error('Storage retrieval failed'));
+      const metrics = await register.metrics();
+
+      expect(metrics).to.include('rpc_relay_txpool_pending_count 3');
+      expect(metrics).to.include('rpc_relay_txpool_active_addresses 2');
+      expect(metrics).to.not.match(/^rpc_relay_txpool_storage_errors_total\{/m);
+    });
   });
 
   describe('Payload handling', () => {

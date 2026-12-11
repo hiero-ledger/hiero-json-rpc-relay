@@ -131,6 +131,14 @@ export const METRICS = {
     }),
   },
 
+  /** Shared Redis client metrics. */
+  redis: {
+    commandTimeouts: counter({
+      name: 'rpc_relay_redis_command_timeouts_total',
+      help: 'Redis commands that waited longer than REDIS_COMMAND_TIMEOUT_MS inside the relay and were dropped before being sent.',
+    }),
+  },
+
   /** Mirror Node client metrics. */
   mirrorNode: {
     responseLatency: histogram({
@@ -182,6 +190,13 @@ export const METRICS = {
         'by reason: slice_page_cap (a slice reached MIRROR_NODE_PAGINATION_MAX) or invalid_range (the timestamp ' +
         'range could not be split)',
       labelNames: ['reason'],
+    }),
+    logAddressFetches: counter({
+      name: 'rpc_relay_mirror_node_log_address_fetch_count',
+      help:
+        'Count of log fetches of one address that were due to be fetched in timestamp slices, by how they ended: ' +
+        'first_page (the first page held every log of the address) or sliced (the address was fetched in slices)',
+      labelNames: ['outcome'],
     }),
     phaseDuration: histogram({
       name: 'rpc_relay_mirror_node_phase_duration',
