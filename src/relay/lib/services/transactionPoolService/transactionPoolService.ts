@@ -83,16 +83,24 @@ export class TransactionPoolService implements ITransactionPoolService {
 
     this.pendingCountGauge = metricsFactory.gauge(METRICS.transactionPool.pendingCount, {
       collect: async (): Promise<void> => {
-        const count = await this.getAllTransactionsCount();
-        this.pendingCountGauge.set(count);
+        try {
+          const count = TransactionPoolService.isEnabled() ? await this.storage.getAllTransactionCount() : 0;
+          this.pendingCountGauge.set(count);
+        } catch (error) {
+          this.logger.warn(error, 'Failed to collect pending count gauge, keeping the last value');
+        }
       },
     });
     this.operationsCounter = metricsFactory.counter(METRICS.transactionPool.operations);
     this.storageErrorsCounter = metricsFactory.counter(METRICS.transactionPool.storageErrors);
     this.activeAddressesGauge = metricsFactory.gauge(METRICS.transactionPool.activeAddresses, {
       collect: async (): Promise<void> => {
-        const count = await this.getUniqueAddressesCount();
-        this.activeAddressesGauge.set(count);
+        try {
+          const count = await this.storage.getUniqueAddressCount();
+          this.activeAddressesGauge.set(count);
+        } catch (error) {
+          this.logger.warn(error, 'Failed to collect active addresses gauge, keeping the last value');
+        }
       },
     });
   }
