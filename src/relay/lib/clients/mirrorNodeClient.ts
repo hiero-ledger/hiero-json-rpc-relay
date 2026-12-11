@@ -77,7 +77,7 @@ import {
 import { estimateLogsResponseSize, ResponseSizeBudget } from '../utils/responseSizeBudget';
 import constants from './../constants';
 import type { ICacheClient } from './cache/ICacheClient';
-import { attemptTimingsOf, type HttpAttemptTimings, timeRequestsOf } from './mirrorNodeHttpTimings';
+import { attemptSocketOf, attemptTimingsOf, type HttpAttemptTimings, timeRequestsOf } from './mirrorNodeHttpTimings';
 import type { IOpcodesResponse } from './models/IOpcodesResponse';
 import type { IPrestateResponse } from './models/IPrestateResponse';
 type REQUEST_METHODS = 'GET' | 'POST';
@@ -88,6 +88,7 @@ type MirrorCounterName =
   | 'timeoutRetries'
   | 'logSliceFailures'
   | 'logSequentialFallbacks'
+  | 'logAddressFetches'
   | 'blockRangeCacheWrites'
   | 'blockCacheHits';
 
@@ -590,6 +591,7 @@ export class MirrorNodeClient {
       timeoutRetries: metricsFactory.counter(METRICS.mirrorNode.timeoutRetries),
       logSliceFailures: metricsFactory.counter(METRICS.mirrorNode.logSliceFailures),
       logSequentialFallbacks: metricsFactory.counter(METRICS.mirrorNode.logSequentialFallbacks),
+      logAddressFetches: metricsFactory.counter(METRICS.mirrorNode.logAddressFetches),
       blockRangeCacheWrites: metricsFactory.counter(METRICS.mirrorNode.blockRangeCacheWrites),
       blockCacheHits: metricsFactory.counter(METRICS.mirrorNode.blockCacheHits),
     };
@@ -806,6 +808,7 @@ export class MirrorNodeClient {
     const callStart = performance.now();
     // Timings of the attempts axios-retry gave up on; the last attempt is read from the response or the final error.
     const retriedAttempts: HttpAttemptTimings[] = [];
+    let failedAttempts = 0;
     let parseMs = 0;
     const onParsed = (ms: number, body: unknown): void => {
       parseMs += ms;
@@ -835,6 +838,7 @@ export class MirrorNodeClient {
       // Count retries here, since the catch below only sees the last attempt.
       const retryConfig: IAxiosRetryConfig = {
         onRetry: (_retryCount, retryError) => {
+          failedAttempts++;
           const attempt = attemptTimingsOf(retryError.request);
           if (attempt) {
             retriedAttempts.push(attempt);
@@ -842,6 +846,7 @@ export class MirrorNodeClient {
           this.incrementMirrorCounter('retries', pathLabel);
           if (MirrorNodeClient.isTimeoutError(retryError)) {
             this.incrementMirrorCounter('timeoutRetries', pathLabel);
+            this.warnTimedOutAttempt(method, path, failedAttempts, attempt, retryError.request);
           }
         },
       };
@@ -918,17 +923,14 @@ export class MirrorNodeClient {
         MirrorNodeClient.unknownServerErrorHttpStatusCode; // Use custom 567 status code as fallback
 
       // Record metrics
-      this.observeCallPhases(
-        pathLabel,
-        retriedAttempts,
-        attemptTimingsOf((error as { request?: unknown }).request),
-        parseMs,
-        callStart,
-      );
+      const failedRequest = (error as { request?: unknown }).request;
+      const lastAttempt = attemptTimingsOf(failedRequest);
+      this.observeCallPhases(pathLabel, retriedAttempts, lastAttempt, parseMs, callStart);
       this.addLabelToMirrorResponseHistogram(pathLabel, effectiveStatusCode.toString(), ms);
       this.addLabelToMirrorErrorCodeCounter(pathLabel, effectiveStatusCode.toString());
       if (MirrorNodeClient.isTimeoutError(axiosError)) {
         this.incrementMirrorCounter('timeouts', pathLabel);
+        this.warnTimedOutAttempt(method, path, failedAttempts + 1, lastAttempt, failedRequest);
       }
 
       // always abort the request on failure as the axios call can hang until the parent code/stack times out (might be a few minutes in a server-side applications)
@@ -951,6 +953,43 @@ export class MirrorNodeClient {
       this.mirrorInFlightGauge.labels(pathLabel).dec();
       this.inFlight--;
     }
+  }
+
+  /**
+   * Logs where a timed-out attempt was stuck and the socket it ran on. A request stuck in `ttfb` on a reused socket
+   * that sat idle in the pool points at a connection the network dropped without a reset; `local` (the relay's
+   * address and port) and the log time let the connection be found in NAT or load balancer logs.
+   *
+   * @param method - HTTP method of the request.
+   * @param path - Path of the request.
+   * @param attemptNumber - 1 for the first attempt, then one more per retry.
+   * @param timings - Phases of the attempt, from {@link attemptTimingsOf}.
+   * @param request - `error.request` from axios.
+   */
+  private warnTimedOutAttempt(
+    method: REQUEST_METHODS,
+    path: string,
+    attemptNumber: number,
+    timings: HttpAttemptTimings | undefined,
+    request: unknown,
+  ): void {
+    const socket = attemptSocketOf(request);
+    const phases = Object.entries(timings?.phases ?? {});
+    const round = (ms: number | undefined): number | undefined => (ms === undefined ? undefined : Math.round(ms));
+    this.logger.warn(
+      `Mirror node request timed out: method=%s, path=%s, attempt=%s, stuckIn=%s, phases=%s, socket=%s, local=%s, remote=%s, socketAgeMs=%s, idleBeforeMs=%s, attemptsOnSocket=%s`,
+      method,
+      path,
+      attemptNumber,
+      phases[phases.length - 1]?.[0],
+      phases.map(([phase, ms]) => `${phase}:${Math.round(ms)}`).join('/'),
+      socket?.kind,
+      socket?.local,
+      socket?.remote,
+      round(socket?.ageMs),
+      round(socket?.idleMs),
+      socket?.attemptsOnSocket,
+    );
   }
 
   /**
@@ -2130,7 +2169,8 @@ export class MirrorNodeClient {
    * Core implementation for fetching contract logs with optional parallel timestamp slicing.
    * Shared by both generic and address-specific log retrieval methods to eliminate duplication.
    *
-   * Attempts timestamp slicing when sliceCount > 1 and timestamp range is provided.
+   * Attempts timestamp slicing when sliceCount > 1 and timestamp range is provided. An address is sliced only when
+   * its first page has a next link; otherwise that page is the result.
    * Falls back to sequential pagination when slicing is not applicable, the range cannot be split, or a slice
    * reached its page cap. Any other error from the slices is thrown to the caller.
    *
@@ -2155,9 +2195,30 @@ export class MirrorNodeClient {
     limits?: ILogsSizeLimits,
   ): Promise<MirrorNodeContractLog[]> {
     const timestampRange = contractLogsResultsParams?.timestamp;
+    const isSliced = Boolean(timestampRange) && sliceCount > 1;
+    const isAddressFetch = pathLabel === MirrorNodeClient.GET_CONTRACT_RESULT_LOGS_BY_ADDRESS_ENDPOINT;
+
+    // The slice count is sized for the whole range, and one address rarely has more than a page of it.
+    if (isSliced && isAddressFetch) {
+      const firstPage = await this.fetchFirstLogsPage(
+        apiEndpoint,
+        pathLabel,
+        requestDetails,
+        callLimiter,
+        contractLogsResultsParams,
+        limitOrderParams,
+        limits,
+      );
+
+      this.incrementMirrorCounter('logAddressFetches', firstPage.hasNextPage ? 'sliced' : 'first_page');
+
+      if (!firstPage.hasNextPage) {
+        return firstPage.logs;
+      }
+    }
 
     // Attempt parallel timestamp slicing when applicable
-    if (timestampRange && sliceCount > 1) {
+    if (isSliced) {
       const slicesLimits: ILogsSizeLimits | undefined = limits && {
         ...limits,
         budget: limits.budget.createChild(),
@@ -2224,6 +2285,66 @@ export class MirrorNodeClient {
         this.getMirrorNodeRequestRetryCount(),
         limits,
       );
+    } finally {
+      release();
+    }
+  }
+
+  /**
+   * Fetches the first page of the logs of an address over its whole timestamp range, without slicing.
+   *
+   * A page without a next link holds every log of the address in the range. A page with a next link is dropped,
+   * and none of its bytes are charged to the size limits: the caller fetches the range again in slices.
+   *
+   * @param apiEndpoint - API endpoint of the address
+   * @param pathLabel - Template path for error handling categorization
+   * @param requestDetails - Request details for logging and tracking
+   * @param callLimiter - Limiter of the log retrieval; the page holds one of its permits
+   * @param contractLogsResultsParams - Query parameters for contract logs results
+   * @param limitOrderParams - Pagination limit and ordering parameters
+   * @param limits - Optional size limits of the `eth_getLogs` call the logs are fetched for
+   * @returns The mature logs of the page, and whether the address has more logs than the page holds
+   */
+  private async fetchFirstLogsPage(
+    apiEndpoint: string,
+    pathLabel: string,
+    requestDetails: RequestDetails,
+    callLimiter: ConcurrencyLimiter,
+    contractLogsResultsParams?: IContractLogsResultsParams,
+    limitOrderParams?: ILimitOrderParams,
+    limits?: ILogsSizeLimits,
+  ): Promise<{ logs: MirrorNodeContractLog[]; hasNextPage: boolean }> {
+    const queryParams = this.prepareLogsParams(contractLogsResultsParams, limitOrderParams);
+    let hasNextPage = false;
+
+    const release = await this.acquireLogsCallPermit(callLimiter, pathLabel, getRequestAbortSignal(requestDetails));
+    try {
+      const logs = await this.fetchLogsWithImmatureRetry(
+        async (options) => {
+          const response = await this.get<Record<string, MirrorNodeContractLog[]> & { links?: IMirrorNodeLinks }>(
+            `${apiEndpoint}${queryParams}`,
+            pathLabel,
+            requestDetails,
+            undefined,
+            options?.maxPageBytes,
+          );
+
+          hasNextPage = Boolean(response?.links?.next);
+          if (hasNextPage) {
+            return [];
+          }
+
+          const page = response?.[MirrorNodeClient.CONTRACT_RESULT_LOGS_PROPERTY] ?? [];
+          options?.onPage?.(page);
+
+          return page;
+        },
+        requestDetails,
+        this.getMirrorNodeRequestRetryCount(),
+        limits,
+      );
+
+      return { logs, hasNextPage };
     } finally {
       release();
     }
