@@ -758,7 +758,31 @@ export class MirrorNodeClient {
     try {
       return await MirrorNodeClient.logsRequestLimiter.acquire(getRequestAbortSignal(requestDetails));
     } finally {
-      this.mirrorLogsLimiterWaitHistogram.labels(pathLabel).observe(performance.now() - waitStart);
+      this.mirrorLogsLimiterWaitHistogram.labels(pathLabel, 'global').observe(performance.now() - waitStart);
+    }
+  }
+
+  /**
+   * Waits for a permit of the limiter of a log retrieval (MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY) and records how
+   * long the request waited since it was ready to be sent.
+   *
+   * @param callLimiter - Limiter of the log retrieval.
+   * @param pathLabel - Template path of the request, used as the metric label.
+   * @param signal - Aborting it takes the request out of the queue.
+   * @param readyAt - When the request was ready to be sent; slices of one address are all ready when slicing starts.
+   * @returns The function that gives the permit back.
+   * @throws The abort reason, when the request is abandoned while it waits.
+   */
+  private async acquireLogsCallPermit(
+    callLimiter: ConcurrencyLimiter,
+    pathLabel: string,
+    signal: AbortSignal | undefined,
+    readyAt: number = performance.now(),
+  ): Promise<ReleasePermit> {
+    try {
+      return await callLimiter.acquire(signal);
+    } finally {
+      this.mirrorLogsLimiterWaitHistogram.labels(pathLabel, 'call').observe(performance.now() - readyAt);
     }
   }
 
@@ -2182,7 +2206,7 @@ export class MirrorNodeClient {
     // Sequential fetching: fallback or when slicing not applicable
     const queryParams = this.prepareLogsParams(contractLogsResultsParams, limitOrderParams);
 
-    const release = await callLimiter.acquire(getRequestAbortSignal(requestDetails));
+    const release = await this.acquireLogsCallPermit(callLimiter, pathLabel, getRequestAbortSignal(requestDetails));
     try {
       return await this.fetchLogsWithImmatureRetry(
         (options) =>
@@ -2830,10 +2854,12 @@ export class MirrorNodeClient {
       }
     };
 
+    // every slice is ready now, so the wait of a later slice includes the time the earlier ones took to get a permit
+    const slicesReadyAt = performance.now();
     for (const slice of slices) {
       let release: ReleasePermit;
       try {
-        release = await callLimiter.acquire(slicesSignal);
+        release = await this.acquireLogsCallPermit(callLimiter, pathLabel, slicesSignal, slicesReadyAt);
       } catch (error) {
         // the wait ends early only when a slice failed or the caller abandoned the request, both handled below
         failure ??= isRequestAborted(requestDetails) ? undefined : { error };

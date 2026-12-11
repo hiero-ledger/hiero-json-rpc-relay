@@ -10697,7 +10697,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "description": "Time a Mirror Node log request waited for a permit of the MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS limit before it was sent, by path. Empty while MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS is 0 (disabled). With WORKERS_POOL_ENABLED, only the main thread's limiter is reported: worker threads keep their own, unexported.",
+          "description": "Time a Mirror Node log request waited for a permit before it was sent, by path and scope: global is the MIRROR_NODE_LOGS_MAX_CONCURRENT_REQUESTS limit of the process (empty while it is 0, disabled), call is the MIRROR_NODE_TIMESTAMP_SLICING_CONCURRENCY cap of one log retrieval (per address while the limit is 0). With WORKERS_POOL_ENABLED, only the main thread's limiter is reported: worker threads keep their own, unexported.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -10779,9 +10779,9 @@
                 "uid": "grafanacloud-prom"
               },
               "editorMode": "code",
-              "expr": "histogram_quantile(0.95, sum by (le, method) (rate(rpc_relay_mirror_node_logs_limiter_wait_bucket{namespace=\"$namespace\"}[$__rate_interval])))",
+              "expr": "histogram_quantile(0.95, sum by (le, method, scope) (rate(rpc_relay_mirror_node_logs_limiter_wait_bucket{namespace=\"$namespace\"}[$__rate_interval])))",
               "interval": "1m",
-              "legendFormat": "{{method}}",
+              "legendFormat": "{{method}} {{scope}}",
               "range": true,
               "refId": "A"
             }
