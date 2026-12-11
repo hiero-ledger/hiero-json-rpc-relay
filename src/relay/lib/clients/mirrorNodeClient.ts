@@ -77,7 +77,7 @@ import {
 import { estimateLogsResponseSize, ResponseSizeBudget } from '../utils/responseSizeBudget';
 import constants from './../constants';
 import type { ICacheClient } from './cache/ICacheClient';
-import { attemptTimingsOf, type HttpAttemptTimings, timeRequestsOf } from './mirrorNodeHttpTimings';
+import { attemptSocketOf, attemptTimingsOf, type HttpAttemptTimings, timeRequestsOf } from './mirrorNodeHttpTimings';
 import type { IOpcodesResponse } from './models/IOpcodesResponse';
 import type { IPrestateResponse } from './models/IPrestateResponse';
 type REQUEST_METHODS = 'GET' | 'POST';
@@ -806,6 +806,7 @@ export class MirrorNodeClient {
     const callStart = performance.now();
     // Timings of the attempts axios-retry gave up on; the last attempt is read from the response or the final error.
     const retriedAttempts: HttpAttemptTimings[] = [];
+    let failedAttempts = 0;
     let parseMs = 0;
     const onParsed = (ms: number, body: unknown): void => {
       parseMs += ms;
@@ -835,6 +836,7 @@ export class MirrorNodeClient {
       // Count retries here, since the catch below only sees the last attempt.
       const retryConfig: IAxiosRetryConfig = {
         onRetry: (_retryCount, retryError) => {
+          failedAttempts++;
           const attempt = attemptTimingsOf(retryError.request);
           if (attempt) {
             retriedAttempts.push(attempt);
@@ -842,6 +844,7 @@ export class MirrorNodeClient {
           this.incrementMirrorCounter('retries', pathLabel);
           if (MirrorNodeClient.isTimeoutError(retryError)) {
             this.incrementMirrorCounter('timeoutRetries', pathLabel);
+            this.warnTimedOutAttempt(method, path, failedAttempts, attempt, retryError.request);
           }
         },
       };
@@ -918,17 +921,14 @@ export class MirrorNodeClient {
         MirrorNodeClient.unknownServerErrorHttpStatusCode; // Use custom 567 status code as fallback
 
       // Record metrics
-      this.observeCallPhases(
-        pathLabel,
-        retriedAttempts,
-        attemptTimingsOf((error as { request?: unknown }).request),
-        parseMs,
-        callStart,
-      );
+      const failedRequest = (error as { request?: unknown }).request;
+      const lastAttempt = attemptTimingsOf(failedRequest);
+      this.observeCallPhases(pathLabel, retriedAttempts, lastAttempt, parseMs, callStart);
       this.addLabelToMirrorResponseHistogram(pathLabel, effectiveStatusCode.toString(), ms);
       this.addLabelToMirrorErrorCodeCounter(pathLabel, effectiveStatusCode.toString());
       if (MirrorNodeClient.isTimeoutError(axiosError)) {
         this.incrementMirrorCounter('timeouts', pathLabel);
+        this.warnTimedOutAttempt(method, path, failedAttempts + 1, lastAttempt, failedRequest);
       }
 
       // always abort the request on failure as the axios call can hang until the parent code/stack times out (might be a few minutes in a server-side applications)
@@ -951,6 +951,43 @@ export class MirrorNodeClient {
       this.mirrorInFlightGauge.labels(pathLabel).dec();
       this.inFlight--;
     }
+  }
+
+  /**
+   * Logs where a timed-out attempt was stuck and the socket it ran on. A request stuck in `ttfb` on a reused socket
+   * that sat idle in the pool points at a connection the network dropped without a reset; `local` (the relay's
+   * address and port) and the log time let the connection be found in NAT or load balancer logs.
+   *
+   * @param method - HTTP method of the request.
+   * @param path - Path of the request.
+   * @param attemptNumber - 1 for the first attempt, then one more per retry.
+   * @param timings - Phases of the attempt, from {@link attemptTimingsOf}.
+   * @param request - `error.request` from axios.
+   */
+  private warnTimedOutAttempt(
+    method: REQUEST_METHODS,
+    path: string,
+    attemptNumber: number,
+    timings: HttpAttemptTimings | undefined,
+    request: unknown,
+  ): void {
+    const socket = attemptSocketOf(request);
+    const phases = Object.entries(timings?.phases ?? {});
+    const round = (ms: number | undefined): number | undefined => (ms === undefined ? undefined : Math.round(ms));
+    this.logger.warn(
+      `Mirror node request timed out: method=%s, path=%s, attempt=%s, stuckIn=%s, phases=%s, socket=%s, local=%s, remote=%s, socketAgeMs=%s, idleBeforeMs=%s, attemptsOnSocket=%s`,
+      method,
+      path,
+      attemptNumber,
+      phases[phases.length - 1]?.[0],
+      phases.map(([phase, ms]) => `${phase}:${Math.round(ms)}`).join('/'),
+      socket?.kind,
+      socket?.local,
+      socket?.remote,
+      round(socket?.ageMs),
+      round(socket?.idleMs),
+      socket?.attemptsOnSocket,
+    );
   }
 
   /**
