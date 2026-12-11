@@ -271,7 +271,11 @@ export class TransactionService implements ITransactionService {
    * @returns {Promise<ITransactionReceipt | null>} A promise that resolves to a transaction receipt or null if not found
    */
   async getTransactionReceipt(hash: string, requestDetails: RequestDetails): Promise<ITransactionReceipt | null> {
-    const { contractResult: receiptResponse } = await this.getContractResultOrSyntheticLogs(hash, requestDetails);
+    let { contractResult: receiptResponse } = await this.getContractResultOrSyntheticLogs(hash, requestDetails);
+
+    if (receiptResponse === null) {
+      receiptResponse = await this.getContractResultByRecordedTimestamp(hash, requestDetails);
+    }
 
     if (receiptResponse === null) {
       // Mirror Node has nothing for this hash. When tracing is enabled, consult the store: a recorded
@@ -804,6 +808,56 @@ export class TransactionService implements ITransactionService {
     contractResult = await this.mirrorNodeClient.getContractResult(hash, requestDetails);
 
     return { contractResult: contractResult?.hash !== undefined ? contractResult : null, syntheticLogs };
+  }
+
+  /**
+   * Finds a synthetic transaction by the consensus timestamp recorded when its block was served, for hashes the
+   * Mirror Node cannot find. A failed index read counts as nothing recorded; Mirror Node failures propagate.
+   *
+   * @param hash The transaction hash
+   * @param requestDetails The request details for logging and tracking
+   * @returns The contract result details, or null when nothing is recorded or found for the hash
+   */
+  private async getContractResultByRecordedTimestamp(
+    hash: string,
+    requestDetails: RequestDetails,
+  ): Promise<MirrorNodeContractResultDetails | null> {
+    const normalizedHash = hash.toLowerCase();
+    let consensusTimestamp: string | null;
+
+    try {
+      consensusTimestamp = await this.mirrorNodeClient.transactionTimestampIndex.get(normalizedHash);
+    } catch (error) {
+      this.logger.warn(`Failed to read the recorded consensus timestamp of %s: %s`, hash, error);
+      return null;
+    }
+
+    if (!consensusTimestamp) {
+      return null;
+    }
+
+    const contractResults = await this.mirrorNodeClient.getContractResults(requestDetails, {
+      timestamp: consensusTimestamp,
+    });
+    const contractResult = contractResults.find((result) => result.hash?.toLowerCase() === normalizedHash);
+
+    if (!contractResult) {
+      return null;
+    }
+
+    const contractResultDetails = await this.mirrorNodeClient.getContractResultsDetails(
+      contractResult.contract_id,
+      consensusTimestamp,
+      requestDetails,
+    );
+
+    if (contractResultDetails?.hash?.toLowerCase() !== normalizedHash) {
+      return null;
+    }
+
+    this.logger.debug(`resolved %s by recorded consensus timestamp %s`, hash, consensusTimestamp);
+
+    return contractResultDetails;
   }
 
   /**
