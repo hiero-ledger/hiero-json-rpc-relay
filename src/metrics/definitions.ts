@@ -131,6 +131,14 @@ export const METRICS = {
     }),
   },
 
+  /** Shared Redis client metrics. */
+  redis: {
+    commandTimeouts: counter({
+      name: 'rpc_relay_redis_command_timeouts_total',
+      help: 'Redis commands that waited longer than REDIS_COMMAND_TIMEOUT_MS inside the relay and were dropped before being sent.',
+    }),
+  },
+
   /** Mirror Node client metrics. */
   mirrorNode: {
     responseLatency: histogram({
