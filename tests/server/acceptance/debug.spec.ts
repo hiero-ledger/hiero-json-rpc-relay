@@ -922,8 +922,8 @@ describe('@debug API Acceptance Tests', function () {
         let prestateEndpointUnavailable = false;
 
         before(async function () {
-          // `counter` lives in slot 0 and holds 1, so the write survives the mirror node's zero value filter,
-          // while `salt` and `salt2` stay untouched.
+          // `counter` lives in slot 0 and holds 1 before the write, so the slot is reported even by mirror node
+          // versions that leave out slots that were zero, while `salt` and `salt2` stay untouched.
           const updateCounter = deployerContract.getFunction('updateCounter');
           const updateCounterTx = await updateCounter(7);
 
