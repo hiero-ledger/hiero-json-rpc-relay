@@ -1010,6 +1010,29 @@ describe('@debug API Acceptance Tests', function () {
           expect(result.post[deployer].storage[COUNTER_SLOT]).to.equal(ethers.zeroPadValue(ethers.toBeHex(13), 32));
         });
 
+        it('should show a slot written for the first time in post only', async function () {
+          if (endpointStatus !== 'enabled') {
+            this.skip(); // #6067: needs the mirror node prestate endpoint
+          }
+
+          // The runtime code `600160005500` writes 1 to slot 0, which the deployment leaves unset.
+          const firstWriteContract = await Utils.deployContract(
+            [],
+            '0x6006600c60003960066000f3600160005500',
+            accounts[0].wallet,
+          );
+          const firstWriteAddress = firstWriteContract.target as string;
+
+          const transaction = await Utils.buildTransaction(relay, firstWriteAddress, accounts[0].address, '0x');
+          const receipt = await Utils.getReceipt(relay, transaction, accounts[0].wallet);
+
+          const result = await relay.call(DEBUG_TRACE_TRANSACTION, [receipt.transactionHash, DIFF_MODE]);
+          const contract = firstWriteAddress.toLowerCase();
+
+          expect(result.pre[contract].storage).to.not.have.property(COUNTER_SLOT);
+          expect(result.post[contract].storage[COUNTER_SLOT]).to.equal(ethers.zeroPadValue(ethers.toBeHex(1), 32));
+        });
+
         it("should show the sender's nonce going up by one", async function () {
           if (endpointStatus !== 'enabled') {
             this.skip();
