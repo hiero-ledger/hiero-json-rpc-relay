@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { expect } from 'chai';
+import chai, { expect } from 'chai';
+import chaiAsPromised from 'chai-as-promised';
 import http from 'http';
 import { type AddressInfo } from 'net';
 import pino from 'pino';
 import { type MetricObjectWithValues, type MetricValueWithName, Registry } from 'prom-client';
 
 import { MirrorNodeClient } from '../../../../src/relay/lib/clients';
-import { attemptTimingsOf } from '../../../../src/relay/lib/clients/mirrorNodeHttpTimings';
+import { attemptSocketOf, attemptTimingsOf } from '../../../../src/relay/lib/clients/mirrorNodeHttpTimings';
 import { CacheClientFactory } from '../../../../src/relay/lib/factories/cacheClientFactory';
 import { RequestDetails } from '../../../../src/relay/lib/types';
 import { withOverriddenEnvsInMochaTest } from '../../helpers';
+
+chai.use(chaiAsPromised);
 
 describe('MirrorNodeClient HTTP phase metrics', function () {
   this.timeout(10000);
@@ -253,5 +256,78 @@ describe('MirrorNodeClient HTTP phase metrics', function () {
     );
 
     expect(attemptTimingsOf(request)).to.be.undefined;
+    expect(attemptSocketOf(request)).to.be.undefined;
+  });
+
+  describe('timed-out attempt warning', () => {
+    let warnings: { msg: string }[];
+    const warningLogger = pino(
+      { level: 'warn' },
+      { write: (line: string): void => void warnings.push(JSON.parse(line)) },
+    );
+    const newWarningClient = (): MirrorNodeClient => {
+      const registry = new Registry();
+      return new MirrorNodeClient(baseUrl, warningLogger, registry, CacheClientFactory.create(logger, registry));
+    };
+    const timeoutWarnings = (): string[] =>
+      warnings.map((warning) => warning.msg).filter((msg) => msg.startsWith('Mirror node request timed out'));
+    const field = (msg: string, name: string): string | undefined => msg.match(new RegExp(`${name}=([^,]*)`))?.[1];
+
+    beforeEach(() => {
+      warnings = [];
+    });
+
+    withOverriddenEnvsInMochaTest({ MIRROR_NODE_TIMEOUT: 150, MIRROR_NODE_RETRIES: 0 }, () => {
+      it('logs the reused socket a request got stuck on, with its endpoints, age and idle time', async () => {
+        const client = newWarningClient();
+        await client.get('network/fees', pathLabel, requestDetails);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        responseDelayMs = 400;
+
+        await expect(client.get('network/fees', pathLabel, requestDetails)).to.be.rejected;
+
+        const [msg, ...rest] = timeoutWarnings();
+        expect(rest).to.be.empty;
+        expect(field(msg, 'method')).to.equal('GET');
+        expect(field(msg, 'path')).to.equal('network/fees');
+        expect(field(msg, 'attempt')).to.equal('1');
+        expect(field(msg, 'stuckIn')).to.equal('ttfb');
+        expect(field(msg, 'phases')).to.match(/^pool_wait:\d+\/ttfb:\d+$/);
+        expect(field(msg, 'socket')).to.equal('reused');
+        expect(field(msg, 'local')).to.match(/^127\.0\.0\.1:\d+$/);
+        expect(field(msg, 'remote')).to.equal(`127.0.0.1:${(server.address() as AddressInfo).port}`);
+        expect(Number(field(msg, 'idleBeforeMs'))).to.be.at.least(45);
+        expect(Number(field(msg, 'socketAgeMs'))).to.be.at.least(Number(field(msg, 'idleBeforeMs')) + 140);
+        expect(field(msg, 'attemptsOnSocket')).to.equal('2');
+      });
+
+      it('does not log a request that fails without timing out', async () => {
+        dropNext = 1;
+
+        await newWarningClient()
+          .get('network/fees', pathLabel, requestDetails)
+          .catch(() => undefined);
+
+        expect(requestsSeen).to.equal(1);
+        expect(timeoutWarnings()).to.be.empty;
+      });
+    });
+
+    withOverriddenEnvsInMochaTest({ MIRROR_NODE_TIMEOUT: 150, MIRROR_NODE_RETRY_DELAY: 1 }, () => {
+      it('logs every timed-out attempt, each on the new socket that replaced the destroyed one', async () => {
+        responseDelayMs = 400;
+
+        await expect(newWarningClient().get('network/fees', pathLabel, requestDetails, 1)).to.be.rejected;
+
+        const messages = timeoutWarnings();
+        expect(messages.map((msg) => field(msg, 'attempt'))).to.deep.equal(['1', '2']);
+        for (const msg of messages) {
+          expect(field(msg, 'socket')).to.equal('new');
+          expect(field(msg, 'idleBeforeMs')).to.equal('undefined');
+          expect(field(msg, 'attemptsOnSocket')).to.equal('1');
+        }
+        expect(field(messages[0], 'local')).to.not.equal(field(messages[1], 'local'));
+      });
+    });
   });
 });

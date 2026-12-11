@@ -28,8 +28,43 @@ export interface HttpAttemptTimings {
   readonly phases: Partial<Record<HttpAttemptPhase, number>>;
 }
 
+/**
+ * The socket one attempt ran on, so a timeout can tell a dead kept-alive connection from a slow Mirror Node: a request
+ * written on a reused socket that the network dropped without a reset waits for a response that never comes.
+ */
+export interface HttpAttemptSocket {
+  readonly kind: SocketKind;
+  /** Local endpoint as `address:port`, the key to find the connection in NAT or load balancer logs. */
+  readonly local?: string;
+  /** Remote endpoint as `address:port`; absent, like `local`, when the socket never connected. */
+  readonly remote?: string;
+  /** Milliseconds from opening the socket to the end of the attempt. */
+  readonly ageMs: number;
+  /** Milliseconds a reused socket sat free in the pool before the attempt took it; absent for a new socket. */
+  readonly idleMs?: number;
+  /** Attempts the socket carried, this one included. */
+  readonly attemptsOnSocket: number;
+}
+
+/** What is kept per socket across the attempts it carries. */
+interface SocketStats {
+  openedAt: number;
+  attempts: number;
+  /** When the last attempt on the socket received its whole response, so the socket went back to the pool. */
+  freedAt?: number;
+}
+
+interface SocketMarks {
+  openedAt: number;
+  attemptsOnSocket: number;
+  idleMs?: number;
+  local?: string;
+  remote?: string;
+}
+
 interface Marks {
   created: number;
+  socketInfo?: SocketMarks;
   socket?: number;
   lookup?: number;
   connect?: number;
@@ -50,6 +85,8 @@ type MarkedRequest = ClientRequest & { [MARKS]?: Marks; agent?: Agent; protocol?
  * Node clients register theirs, so other HTTP traffic is ignored.
  */
 const timedAgents = new WeakMap<Agent, () => void>();
+
+const socketStats = new WeakMap<Socket, SocketStats>();
 
 let subscribed = false;
 
@@ -79,21 +116,51 @@ function onRequestCreated(message: unknown): void {
   const marks: Marks = { created: performance.now() };
   request[MARKS] = marks;
 
+  let stats: SocketStats | undefined;
   request.once('socket', (socket: Socket) => {
-    marks.socket = performance.now();
+    const now = performance.now();
+    marks.socket = now;
     // A kept-alive socket is already connected; a new one is still connecting when it is handed over.
     marks.reused = !socket.connecting;
+
+    stats = socketStats.get(socket);
+    if (!stats) {
+      stats = { openedAt: now, attempts: 0 };
+      socketStats.set(socket, stats);
+    }
+    stats.attempts++;
+    const socketInfo: SocketMarks = { openedAt: stats.openedAt, attemptsOnSocket: stats.attempts };
+    if (marks.reused && stats.freedAt !== undefined) {
+      socketInfo.idleMs = now - stats.freedAt;
+    }
+    marks.socketInfo = socketInfo;
+    // read the endpoints while the socket is open: once a timed-out request destroys it they are gone
+    const readEndpoints = (): void => {
+      socketInfo.local = endpoint(socket.localAddress, socket.localPort);
+      socketInfo.remote = endpoint(socket.remoteAddress, socket.remotePort);
+    };
+
     if (socket.connecting) {
       onNewSocket();
       socket.once('lookup', () => (marks.lookup = performance.now()));
-      socket.once('connect', () => (marks.connect = performance.now()));
+      socket.once('connect', () => {
+        marks.connect = performance.now();
+        readEndpoints();
+      });
       socket.once('secureConnect', () => (marks.secureConnect = performance.now()));
+    } else {
+      readEndpoints();
     }
   });
   request.once('finish', () => (marks.finish = performance.now()));
   request.once('response', (response: IncomingMessage) => {
     marks.response = performance.now();
-    response.once('end', () => (marks.end = performance.now()));
+    response.once('end', () => {
+      marks.end = performance.now();
+      if (stats) {
+        stats.freedAt = marks.end;
+      }
+    });
   });
 }
 
@@ -166,6 +233,36 @@ export function attemptTimingsOf(
   }
   phases.download = span(marks.response, marks.end);
   return { socketKind, phases };
+}
+
+/**
+ * Describes the socket an attempt ran on.
+ *
+ * @param request - `response.request` or `error.request` from axios.
+ * @param endedAt - `performance.now()` when the caller saw the attempt end.
+ * @returns The socket, or `undefined` when the request was not timed or never got a socket.
+ */
+export function attemptSocketOf(request: unknown, endedAt: number = performance.now()): HttpAttemptSocket | undefined {
+  const marks = markedRequestOf(request)?.[MARKS];
+  const info = marks?.socketInfo;
+  if (!info) {
+    return undefined;
+  }
+  return {
+    kind: marks.reused ? 'reused' : 'new',
+    local: info.local,
+    remote: info.remote,
+    ageMs: Math.max(0, endedAt - info.openedAt),
+    idleMs: info.idleMs,
+    attemptsOnSocket: info.attemptsOnSocket,
+  };
+}
+
+function endpoint(address: string | undefined, port: number | undefined): string | undefined {
+  if (address === undefined || port === undefined) {
+    return undefined;
+  }
+  return address.includes(':') ? `[${address}]:${port}` : `${address}:${port}`;
 }
 
 /** Whether the native request went over TLS, so a missing `secureConnect` means the handshake never finished. */
