@@ -363,6 +363,89 @@ describe('eth_getLogs response size limits', function () {
     });
   });
 
+  describe('first page of an address before slicing', () => {
+    const ADDRESS = '0x0000000000000000000000000000000000000001';
+    const NEXT_LINK = `/api/v1/contracts/${ADDRESS}/results/logs?limit=100&timestamp=gt:1707944548.000000001`;
+    const urlOf = (config: { url?: string }): string => decodeURIComponent(config.url ?? '');
+    // only the first page requests the original range; every slice has its own bounds
+    const isFirstPage = (url: string): boolean => url.includes(TIMESTAMP_RANGE[0]) && url.includes(TIMESTAMP_RANGE[1]);
+
+    // answers the first page with the given logs and next link, and each of the 4 slices with one log of its own
+    const replyToAddressLogs = (firstPageLogs: MirrorNodeContractLog[], next: string | null): void => {
+      let sliceLogIndex = 100;
+
+      restMock.onGet(LOGS_REGEX).reply((config) => {
+        if (isFirstPage(urlOf(config))) {
+          return [200, JSON.stringify({ logs: firstPageLogs, links: { next } })];
+        }
+
+        return [200, JSON.stringify({ logs: [log(sliceLogIndex++)] })];
+      });
+    };
+
+    const sliceRequests = (): number => restMock.history.get.filter((req) => !isFirstPage(urlOf(req))).length;
+
+    withOverriddenEnvsInMochaTest({ ETH_GET_LOGS_MAX_RESPONSE_SIZE: LOG_SIZE * 5 }, () => {
+      it('charges a returned first page to the budget', async () => {
+        replyToAddressLogs([log(0), log(1)], null);
+
+        const call = createLogsCallLimits(newRequestDetails());
+        const logs = await mirrorNodeClient.getContractResultsLogsByAddress(
+          ADDRESS,
+          call.requestDetails,
+          4,
+          { timestamp: TIMESTAMP_RANGE },
+          undefined,
+          call.limits,
+        );
+        call.dispose();
+
+        expect(logs).to.have.length(2);
+        expect(call.limits.budget.usedBytes).to.equal(LOG_SIZE * 2);
+      });
+
+      it('fails with -32005 and sends no slices when a returned first page exceeds the budget', async () => {
+        replyToAddressLogs([log(0), log(1), log(2), log(3), log(4), log(5)], null);
+
+        const call = createLogsCallLimits(newRequestDetails());
+        const error = await errorOf(
+          mirrorNodeClient.getContractResultsLogsByAddress(
+            ADDRESS,
+            call.requestDetails,
+            4,
+            { timestamp: TIMESTAMP_RANGE },
+            undefined,
+            call.limits,
+          ),
+        );
+        call.dispose();
+
+        expect(error).to.deep.equal(predefined.LOGS_RESPONSE_SIZE_EXCEEDED(LOG_SIZE * 5));
+        expect(sliceRequests()).to.equal(0);
+      });
+
+      it('does not charge a dropped first page to the budget', async () => {
+        // 3 logs on the dropped page and 4 from the slices would exceed the budget of 5, if counted together
+        replyToAddressLogs([log(0), log(1), log(2)], NEXT_LINK);
+
+        const call = createLogsCallLimits(newRequestDetails());
+        const logs = await mirrorNodeClient.getContractResultsLogsByAddress(
+          ADDRESS,
+          call.requestDetails,
+          4,
+          { timestamp: TIMESTAMP_RANGE },
+          undefined,
+          call.limits,
+        );
+        call.dispose();
+
+        expect(logs).to.have.length(4);
+        expect(sliceRequests()).to.equal(4);
+        expect(call.limits.budget.usedBytes).to.equal(LOG_SIZE * 4);
+      });
+    });
+  });
+
   describe('immature-record retries', () => {
     withOverriddenEnvsInMochaTest({ ETH_GET_LOGS_MAX_RESPONSE_SIZE: Math.floor(LOG_SIZE * 1.5) }, () => {
       it('releases the bytes of an attempt before retrying it, so the same logs are not counted twice', async () => {
@@ -452,6 +535,25 @@ describe('eth_getLogs response size limits', function () {
 
           expect(error).to.deep.equal(predefined.MIRROR_NODE_RESPONSE_SIZE_EXCEEDED(1024));
           expect(error.code).to.equal(-32005);
+          expect(upstreamRequests).to.equal(1);
+        });
+
+        it('stops a first page over the limit before an address is sliced, and sends no slices', async () => {
+          const call = createLogsCallLimits(newRequestDetails());
+          const error = await errorOf(
+            newRealClient().getContractResultsLogsByAddress(
+              '0x0000000000000000000000000000000000000001',
+              call.requestDetails,
+              2,
+              { timestamp: TIMESTAMP_RANGE },
+              undefined,
+              call.limits,
+            ),
+          );
+          call.dispose();
+
+          expect(error).to.deep.equal(predefined.MIRROR_NODE_RESPONSE_SIZE_EXCEEDED(1024));
+          await delay(200);
           expect(upstreamRequests).to.equal(1);
         });
 
