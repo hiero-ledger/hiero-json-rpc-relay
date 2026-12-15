@@ -28,7 +28,7 @@ jobs:
 
       - name: Parse Version
         id: version_parser
-        uses: step-security/semver-utils@5aebf08c73e4ba7af693e0708dad10727c39d4ef # v5.1.1
+        uses: step-security/semver-utils@cf68d6d736ec134bea9ca5f823122c9ce92b864e # v5.1.2
         with:
           lenient: false
           version: ${{ github.event.inputs.version }}
