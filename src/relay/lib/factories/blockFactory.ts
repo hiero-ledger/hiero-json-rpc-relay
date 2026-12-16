@@ -17,6 +17,7 @@ import {
   type Transaction7702,
 } from '../model';
 import { type MirrorNodeBlock } from '../types/mirrorNode';
+import { serializedTransactionHex, unsignedSerializedTransactionHex } from '../utils/rawTransaction';
 
 interface BlockFactoryParams {
   blockResponse: MirrorNodeBlock;
@@ -60,7 +61,8 @@ export class BlockFactory {
 
   /**
    * Reconstructs the RLP-encoded raw transaction from a Transaction model object.
-   * Uses ethers.Transaction which handles the EIP-2718 typed transaction envelope automatically.
+   * Builds an ethers.Transaction for field validation and the EIP-2718 envelope, but encodes it with the
+   * linear RLP encoder: ethers' own encoder is O(n²) in the number of access/authorization list items.
    *
    * @param {Transaction} tx - The transaction model object from eth_getTransactionByHash.
    * @returns {string} The RLP-encoded raw transaction as a hex string.
@@ -129,7 +131,7 @@ export class BlockFactory {
 
     // Custom handling for synthetic legacy transactions to avoid EIP-155 encoding of chainId
     if (ethersTx.isLegacy() && tx.r === constants.EMPTY_HEX && tx.s === constants.EMPTY_HEX) {
-      return ethersTx.unsignedSerialized;
+      return unsignedSerializedTransactionHex(ethersTx);
     }
 
     ethersTx.signature = Signature.from({
@@ -138,7 +140,7 @@ export class BlockFactory {
       v: Number(tx.v ?? '0x0'),
     });
 
-    return ethersTx.serialized;
+    return serializedTransactionHex(ethersTx);
   }
 
   /**

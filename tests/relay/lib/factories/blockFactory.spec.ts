@@ -190,6 +190,24 @@ describe('BlockFactory', () => {
       expect(encoded.startsWith('0x04')).to.be.true;
       expect(encoded.length).to.be.greaterThan(10);
     });
+
+    it('should encode a transaction with a large access list in linear time', function () {
+      this.timeout(30_000);
+      // ~5.2k entries ≈ a 130 KB transaction: ethers' own encoder needs ~1.5 s for it (O(n²) in list items).
+      const accessList = Array.from({ length: 5_200 }, (_, i) => ({
+        address: '0x' + i.toString(16).padStart(40, '0'),
+        storageKeys: [],
+      }));
+      const tx = { ...blockInfo.transactions[0], accessList };
+
+      const start = performance.now();
+      const encoded = BlockFactory.rlpEncodeTx(tx);
+      const elapsedMs = performance.now() - start;
+
+      expect(elapsedMs).to.be.lessThan(500);
+      const decoded = RLP.decode(Buffer.from(encoded.slice(4), 'hex')) as NestedUint8Array;
+      expect(decoded[8]).to.have.length(5_200);
+    });
   });
 
   describe('rlpEncodeBlockHeader and rlpEncodeBlock', () => {
