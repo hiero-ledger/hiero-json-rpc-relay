@@ -149,15 +149,19 @@ export async function initializeServer(
     }
   });
 
-  // OpenRPC endpoint
+  // OpenRPC endpoint. The document never changes at runtime, so it is read, parsed and pretty-printed once, on
+  // the first request, and every request after that gets the cached string. This route runs before the rate
+  // limiter, so it must not do blocking work per request.
+  let openRpcDocument: string | undefined;
   app.use(async (ctx, next) => {
     if (ctx.url === '/openrpc') {
-      ctx.status = 200;
-      ctx.body = JSON.stringify(
+      openRpcDocument ??= JSON.stringify(
         JSON.parse(fs.readFileSync(path.resolve(__dirname, '../../docs/openrpc.json')).toString()),
         null,
         2,
       );
+      ctx.status = 200;
+      ctx.body = openRpcDocument;
     } else {
       return next();
     }
