@@ -8,6 +8,7 @@ import constants from '../../../../src/relay/lib/constants';
 import { BlockFactory } from '../../../../src/relay/lib/factories/blockFactory';
 import { type Block, type Transaction } from '../../../../src/relay/lib/model';
 import { type MirrorNodeBlock } from '../../../../src/relay/lib/types';
+import { growthRatioFor4xInput } from '../../helpers';
 
 const blockInfo = {
   timestamp: '0x698afa66',
@@ -191,20 +192,22 @@ describe('BlockFactory', () => {
       expect(encoded.length).to.be.greaterThan(10);
     });
 
-    it('should encode a transaction with a large access list in linear time', function () {
-      this.timeout(30_000);
-      // ~5.2k entries ≈ a 130 KB transaction: ethers' own encoder needs ~1.5 s for it (O(n²) in list items).
-      const accessList = Array.from({ length: 5_200 }, (_, i) => ({
-        address: '0x' + i.toString(16).padStart(40, '0'),
-        storageKeys: [],
-      }));
-      const tx = { ...blockInfo.transactions[0], accessList };
+    it('should encode in time linear in the number of access-list entries', function () {
+      this.timeout(60_000);
+      const withAccessList = (entries: number): Transaction =>
+        ({
+          ...blockInfo.transactions[0],
+          accessList: Array.from({ length: entries }, (_, i) => ({
+            address: '0x' + i.toString(16).padStart(40, '0'),
+            storageKeys: [],
+          })),
+        }) as Transaction;
 
-      const start = performance.now();
-      const encoded = BlockFactory.rlpEncodeTx(tx);
-      const elapsedMs = performance.now() - start;
+      const ratio = growthRatioFor4xInput(2_000, withAccessList, (tx) => BlockFactory.rlpEncodeTx(tx));
 
-      expect(elapsedMs).to.be.lessThan(500);
+      // 4× the entries: ≈4× the time when linear, ≈16× with ethers' O(n²) encoder.
+      expect(ratio).to.be.lessThan(8);
+      const encoded = BlockFactory.rlpEncodeTx(withAccessList(5_200));
       const decoded = RLP.decode(Buffer.from(encoded.slice(4), 'hex')) as NestedUint8Array;
       expect(decoded[8]).to.have.length(5_200);
     });

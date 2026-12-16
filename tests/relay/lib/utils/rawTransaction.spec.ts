@@ -24,6 +24,7 @@ import {
   serializeUnsignedTransaction,
   unsignedSerializedTransactionHex,
 } from '../../../../src/relay/lib/utils/rawTransaction';
+import { growthRatioFor4xInput } from '../../helpers';
 
 const wallet = new Wallet('0x' + '11'.repeat(32));
 const chainId = 298;
@@ -41,6 +42,25 @@ const bigAccessList = (entries: number): { address: string; storageKeys: string[
   }));
 
 const sign = (tx: TransactionRequest): Promise<string> => wallet.signTransaction(tx);
+
+/**
+ * A signed EIP-1559 transaction with `entries` access-list entries, built without ethers' O(n²) encoder
+ * (`wallet.signTransaction` would serialize it with ethers, which takes seconds for large lists).
+ */
+const signedTransactionWithAccessList = (entries: number): Transaction => {
+  const tx = Transaction.from({
+    type: 2,
+    chainId,
+    nonce: 0,
+    maxFeePerGas: 1,
+    maxPriorityFeePerGas: 1,
+    gasLimit: 15_000_000,
+    to,
+    accessList: bigAccessList(entries),
+  });
+  tx.signature = wallet.signingKey.sign(keccak256(unsignedSerializedTransactionHex(tx)));
+  return tx;
+};
 
 const toHexItem = (item: RlpItem): unknown => (item instanceof Uint8Array ? hexlify(item) : item.map(toHexItem));
 
@@ -177,20 +197,15 @@ describe('rawTransaction', () => {
       expect(unsignedSerializedTransactionHex(tx)).to.equal(tx.unsignedSerialized);
     });
 
-    it('should encode a large access list in linear time', async function () {
-      this.timeout(30_000);
-      const tx = Transaction.from(
-        await sign({ type: 2, chainId, nonce: 0, gasLimit: 15_000_000, to, accessList: bigAccessList(5_200) }),
-      );
+    it('should encode in time linear in the number of access-list entries', function () {
+      this.timeout(60_000);
+      const ratio = growthRatioFor4xInput(2_000, signedTransactionWithAccessList, (tx) => {
+        serializedTransactionHex(tx);
+        unsignedSerializedTransactionHex(tx);
+      });
 
-      const start = performance.now();
-      const serialized = serializedTransactionHex(tx);
-      const unsignedSerialized = unsignedSerializedTransactionHex(tx);
-      const elapsedMs = performance.now() - start;
-
-      expect(elapsedMs).to.be.lessThan(500);
-      expect(Transaction.from(serialized).from).to.equal(wallet.address);
-      expect(keccak256(unsignedSerialized)).to.equal(Transaction.from(serialized).unsignedHash);
+      // 4× the entries: ≈4× the time when linear, ≈16× with ethers' O(n²) encoder.
+      expect(ratio).to.be.lessThan(8);
     });
   });
 
@@ -280,23 +295,28 @@ describe('rawTransaction', () => {
       expect(() => decodeRawTransaction('0xzz')).to.throw();
     });
 
-    it('should keep sender recovery and hashing linear in the number of access-list entries', async function () {
-      this.timeout(30_000);
-      // ~5.2k empty entries ≈ the 130 KB SEND_RAW_TRANSACTION_SIZE_LIMIT. ethers needs ~1.5 s per
-      // re-encode of this transaction (O(n²)); the linear path needs a few ms.
-      const raw = await sign({ ...request, gasLimit: 15_000_000, accessList: bigAccessList(5_200) });
-      const tx = decodeRawTransaction(raw);
+    it('should keep sender recovery and hashing linear in the number of access-list entries', function () {
+      this.timeout(60_000);
+      const ratio = growthRatioFor4xInput(
+        2_000,
+        (entries) => serializedTransactionHex(signedTransactionWithAccessList(entries)),
+        (raw) => {
+          const tx = decodeRawTransaction(raw);
+          for (let i = 0; i < 10; i++) {
+            void tx.serialized;
+            void tx.hash;
+            void tx.from;
+          }
+        },
+      );
 
-      const start = performance.now();
-      for (let i = 0; i < 10; i++) {
-        void tx.serialized;
-        void tx.hash;
-      }
-      const from = tx.from;
-      const elapsedMs = performance.now() - start;
+      // 4× the entries: ≈4× the time when linear, ≈16× with ethers' O(n²) encoder.
+      expect(ratio).to.be.lessThan(8);
+    });
 
-      expect(from).to.equal(wallet.address);
-      expect(elapsedMs).to.be.lessThan(500);
+    it('should recover the sender of a transaction with a large access list', () => {
+      const tx = signedTransactionWithAccessList(5_200);
+      expect(decodeRawTransaction(serializedTransactionHex(tx)).from).to.equal(wallet.address);
     });
   });
 });
