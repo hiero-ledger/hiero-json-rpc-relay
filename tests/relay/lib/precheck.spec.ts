@@ -877,8 +877,7 @@ describe('Precheck', async function () {
         data: '0x' + '00'.repeat(constants.SEND_RAW_TRANSACTION_SIZE_LIMIT - 1024),
       };
       const signedTx = await signTransaction(undersizedTx);
-      const tx = ethers.Transaction.from(signedTx);
-      expect(() => precheck.transactionSize(tx)).not.to.throw();
+      expect(() => precheck.transactionSize(ethers.getBytes(signedTx))).not.to.throw();
     });
 
     it('should reject transactions exceeding size limit', async () => {
@@ -888,20 +887,87 @@ describe('Precheck', async function () {
         data: '0x' + '00'.repeat(constants.SEND_RAW_TRANSACTION_SIZE_LIMIT),
       };
 
-      const signedTx = await signTransaction(oversizedTx);
-      const tx = ethers.Transaction.from(signedTx);
+      const rawBytes = ethers.getBytes(await signTransaction(oversizedTx));
 
-      try {
-        precheck.transactionSize(tx);
-        expect('Transaction should have been rejected');
-      } catch (error) {
-        expect(error).to.be.an.instanceOf(JsonRpcError);
-        const expectedError = predefined.TRANSACTION_SIZE_LIMIT_EXCEEDED(
-          (tx.serialized.length - 2) / 2,
-          constants.SEND_RAW_TRANSACTION_SIZE_LIMIT,
+      expect(() => precheck.transactionSize(rawBytes)).to.throw(
+        JsonRpcError,
+        predefined.TRANSACTION_SIZE_LIMIT_EXCEEDED(rawBytes.length, constants.SEND_RAW_TRANSACTION_SIZE_LIMIT).message,
+      );
+    });
+
+    it('should measure the raw bytes, not a re-serialization of the decoded transaction', () => {
+      const rawBytes = new Uint8Array(constants.SEND_RAW_TRANSACTION_SIZE_LIMIT + 1);
+
+      expect(() => precheck.transactionSize(rawBytes)).to.throw(
+        JsonRpcError,
+        predefined.TRANSACTION_SIZE_LIMIT_EXCEEDED(rawBytes.length, constants.SEND_RAW_TRANSACTION_SIZE_LIMIT).message,
+      );
+      expect(() => precheck.transactionSize(rawBytes.subarray(1))).not.to.throw();
+    });
+  });
+
+  describe('rawTransactionType', () => {
+    it('should read the EIP-2718 type byte', () => {
+      expect(Precheck.rawTransactionType(Uint8Array.of(0x01, 0xc0))).to.equal(1);
+      expect(Precheck.rawTransactionType(Uint8Array.of(0x02, 0xc0))).to.equal(2);
+      expect(Precheck.rawTransactionType(Uint8Array.of(0x03, 0xc0))).to.equal(3);
+      expect(Precheck.rawTransactionType(Uint8Array.of(0x04, 0xc0))).to.equal(4);
+    });
+
+    it('should return 0 for a legacy (RLP list) transaction', () => {
+      expect(Precheck.rawTransactionType(Uint8Array.of(0xf8, 0x6b))).to.equal(0);
+      expect(Precheck.rawTransactionType(Uint8Array.of(0xc0))).to.equal(0);
+    });
+
+    it('should return null for empty input', () => {
+      expect(Precheck.rawTransactionType(new Uint8Array(0))).to.be.null;
+    });
+  });
+
+  describe('validateRawTransactionStateless', () => {
+    it('should accept a supported transaction within the size limit', async () => {
+      const signedTx = await signTransaction({
+        type: 2,
+        chainId: defaultChainId,
+        nonce: 0,
+        to: contractAddress1,
+        gasLimit: defaultGasLimit,
+        maxFeePerGas: defaultGasPrice,
+        maxPriorityFeePerGas: defaultGasPrice,
+      });
+
+      expect(() => precheck.validateRawTransactionStateless(ethers.getBytes(signedTx))).not.to.throw();
+    });
+
+    it('should reject an oversized transaction without decoding it', () => {
+      // Not a valid transaction at all: rejecting it proves the size is checked before any decode.
+      const rawBytes = new Uint8Array(constants.SEND_RAW_TRANSACTION_SIZE_LIMIT + 1).fill(0x02);
+
+      expect(() => precheck.validateRawTransactionStateless(rawBytes)).to.throw(
+        JsonRpcError,
+        predefined.TRANSACTION_SIZE_LIMIT_EXCEEDED(rawBytes.length, constants.SEND_RAW_TRANSACTION_SIZE_LIMIT).message,
+      );
+    });
+
+    it('should reject a type-3 transaction from its type byte, without decoding it', () => {
+      expect(() => precheck.validateRawTransactionStateless(Uint8Array.of(0x03, 0xff, 0xff))).to.throw(
+        JsonRpcError,
+        predefined.UNSUPPORTED_TRANSACTION_TYPE_3.message,
+      );
+    });
+
+    withOverriddenEnvsInMochaTest({ TX_TYPE_4_ENABLED: false }, () => {
+      it('should reject a type-4 transaction from its type byte when type 4 is disabled', () => {
+        expect(() => precheck.validateRawTransactionStateless(Uint8Array.of(0x04, 0xff, 0xff))).to.throw(
+          JsonRpcError,
+          predefined.UNSUPPORTED_TRANSACTION_TYPE_4.message,
         );
-        expect(error).to.deep.equal(expectedError);
-      }
+      });
+    });
+
+    it('should leave empty and unknown-type input to the decoder', () => {
+      expect(() => precheck.validateRawTransactionStateless(new Uint8Array(0))).not.to.throw();
+      expect(() => precheck.validateRawTransactionStateless(Uint8Array.of(0x05, 0xc0))).not.to.throw();
     });
   });
 

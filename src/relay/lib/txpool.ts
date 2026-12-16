@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { Transaction } from 'ethers/transaction';
+import { type Transaction } from 'ethers/transaction';
 
 import { ConfigService } from '../../config-service/services';
 import { numberTo0x } from '../formatters';
@@ -8,6 +8,7 @@ import { predefined, type TxPool } from '../index';
 import constants from './constants';
 import { rpcMethod } from './decorators';
 import { type TransactionPoolService } from './services';
+import { decodeRawTransaction } from './utils/rawTransaction';
 import { rpcParamValidationRules } from './validators';
 
 export interface TxPoolTransaction {
@@ -96,7 +97,7 @@ export class TxPoolImpl implements TxPool {
     const txs: TxPoolTransaction[] = [];
 
     rlpTxs.forEach((rlpTx: string) => {
-      const tx: Transaction = Transaction.from(rlpTx);
+      const tx: Transaction = decodeRawTransaction(rlpTx);
 
       const txPoolTransaction: TxPoolTransaction = {
         blockHash: constants.ZERO_HEX_32_BYTE,

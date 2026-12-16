@@ -404,6 +404,7 @@ export class TransactionService implements ITransactionService {
     }
 
     const transactionBuffer = Buffer.from(this.prune0x(transaction), 'hex');
+    this.precheck.validateRawTransactionStateless(transactionBuffer);
     const parsedTx = Precheck.parseRawTransaction(transaction);
 
     // Stateless precheck outside any lock so malformed inputs never queue for the ingress lock.
