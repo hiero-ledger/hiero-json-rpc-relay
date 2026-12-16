@@ -143,6 +143,28 @@ describe('@ethGetBalance using MirrorNode', async function () {
     expect(resBalance).to.equal(DEF_HEX_BALANCE);
   });
 
+  it('should return an error for a block number beyond the latest block and not cache it', async () => {
+    let latestBlockNumber = 10000;
+    restMock
+      .onGet(BLOCKS_LIMIT_ORDER_URL)
+      .reply(() => [
+        200,
+        JSON.stringify({ blocks: [{ ...MOCK_BLOCKS_FOR_BALANCE_RES.blocks[0], number: latestBlockNumber }] }),
+      ]);
+    restMock.onGet(`accounts/${CONTRACT_ADDRESS_1}?transactions=false`).reply(200, JSON.stringify(MOCK_BALANCE_RES));
+
+    // 0x2711 === 10001, one beyond the latest block
+    await expect(ethImpl.getBalance(CONTRACT_ADDRESS_1, '0x2711', requestDetails)).to.be.rejectedWith(
+      predefined.REQUEST_BEYOND_HEAD_BLOCK(10001, 10000).message,
+    );
+
+    // once the block is produced, the same call is answered instead of returning a cached error or balance
+    latestBlockNumber = 10001;
+    const balance = await ethImpl.getBalance(CONTRACT_ADDRESS_1, '0x2711', requestDetails);
+
+    expect(balance).to.equal(DEF_HEX_BALANCE);
+  });
+
   it('should return balance from consensus node', async () => {
     restMock.onGet(BLOCKS_LIMIT_ORDER_URL).reply(200, JSON.stringify(MOCK_BLOCK_NUMBER_1000_RES));
     restMock.onGet(`contracts/${CONTRACT_ADDRESS_1}`).reply(200, JSON.stringify(null));
