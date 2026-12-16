@@ -1064,6 +1064,7 @@ export class EthImpl implements Eth {
           { name: 'fromBlock', value: constants.NON_CACHABLE_BLOCK_PARAMS },
           { name: 'toBlock', value: constants.NON_CACHABLE_BLOCK_PARAMS },
         ],
+        allowMissingFieldsWhenSet: 'blockHash',
       },
     ],
   })

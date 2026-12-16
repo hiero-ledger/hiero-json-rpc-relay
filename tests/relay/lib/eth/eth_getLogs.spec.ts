@@ -12,7 +12,7 @@ import { type MirrorNodeClient, SDKClient } from '../../../../src/relay/lib/clie
 import type { ICacheClient } from '../../../../src/relay/lib/clients/cache/ICacheClient';
 import { type CommonService } from '../../../../src/relay/lib/services';
 import type HAPIService from '../../../../src/relay/lib/services/hapiService/hapiService';
-import { RequestDetails } from '../../../../src/relay/lib/types';
+import { type IGetLogsParams, RequestDetails } from '../../../../src/relay/lib/types';
 import {
   defaultDetailedContractResults,
   defaultDetailedContractResults2,
@@ -833,5 +833,77 @@ describe('@ethGetLogs using MirrorNode', async function () {
         requestDetails,
       ),
     ).to.be.rejectedWith(predefined.INVALID_PARAMETER(0, 'Topic 0 is not a valid hex string').message);
+  });
+
+  describe('caching', () => {
+    const firstLogs = { logs: [DEFAULT_LOGS.logs[0]] };
+    const laterLogs = { logs: [DEFAULT_LOGS.logs[0], DEFAULT_LOGS.logs[1]] };
+    const latestBlockLogsUrl = `contracts/results/logs?timestamp=gte:${latestBlock.timestamp.from}&timestamp=lte:${latestBlock.timestamp.to}&limit=100&order=asc`;
+
+    // The mirror node returns one log on the first call and two afterwards, so a cached second call returns one.
+    const mockLogs = (url: string): void => {
+      let calls = 0;
+      restMock.onGet(url).reply(() => [200, JSON.stringify(calls++ === 0 ? firstLogs : laterLogs)]);
+
+      for (const log of laterLogs.logs) {
+        restMock.onGet(`contracts/${log.address}`).reply(200, JSON.stringify(DEFAULT_CONTRACT));
+      }
+    };
+
+    // Requests leave out the fields they do not set, so the filter is built without them.
+    const getLogsTwice = async (filter: Partial<IGetLogsParams>): Promise<number> => {
+      await ethImpl.getLogs(filter as IGetLogsParams, requestDetails);
+      const secondResult = await ethImpl.getLogs(filter as IGetLogsParams, requestDetails);
+
+      return secondResult.length;
+    };
+
+    it('should not cache a filter without fromBlock and toBlock', async function () {
+      restMock.onGet(BLOCKS_LIMIT_ORDER_URL).reply(200, JSON.stringify({ blocks: [latestBlock] }));
+      mockLogs(latestBlockLogsUrl);
+
+      const secondResultLength = await getLogsTwice({});
+
+      expect(secondResultLength).to.equal(laterLogs.logs.length);
+    });
+
+    it('should not cache a filter with only fromBlock', async function () {
+      restMock.onGet(BLOCKS_LIMIT_ORDER_URL).reply(200, JSON.stringify({ blocks: [latestBlock] }));
+      restMock.onGet('blocks/17').reply(200, JSON.stringify(latestBlock));
+      mockLogs(latestBlockLogsUrl);
+
+      const secondResultLength = await getLogsTwice({ fromBlock: '0x11' });
+
+      expect(secondResultLength).to.equal(laterLogs.logs.length);
+    });
+
+    it('should not cache a filter with only toBlock', async function () {
+      restMock.onGet(BLOCKS_LIMIT_ORDER_URL).reply(200, JSON.stringify({ blocks: [latestBlock] }));
+      restMock.onGet('blocks/17').reply(200, JSON.stringify(latestBlock));
+      mockLogs(latestBlockLogsUrl);
+
+      const secondResultLength = await getLogsTwice({ toBlock: '0x11' });
+
+      expect(secondResultLength).to.equal(laterLogs.logs.length);
+    });
+
+    it('should cache a filter with numeric fromBlock and toBlock', async function () {
+      restMock.onGet(BLOCKS_LIMIT_ORDER_URL).reply(200, JSON.stringify({ blocks: [latestBlock] }));
+      restMock.onGet('blocks/17').reply(200, JSON.stringify(latestBlock));
+      mockLogs(latestBlockLogsUrl);
+
+      const secondResultLength = await getLogsTwice({ fromBlock: '0x11', toBlock: '0x11' });
+
+      expect(secondResultLength).to.equal(firstLogs.logs.length);
+    });
+
+    it('should cache a blockHash filter', async function () {
+      restMock.onGet(`blocks/${BLOCK_HASH}`).reply(200, JSON.stringify(DEFAULT_BLOCK));
+      mockLogs(CONTRACT_RESULTS_LOGS_WITH_FILTER_URL);
+
+      const secondResultLength = await getLogsTwice({ blockHash: BLOCK_HASH });
+
+      expect(secondResultLength).to.equal(firstLogs.logs.length);
+    });
   });
 });
