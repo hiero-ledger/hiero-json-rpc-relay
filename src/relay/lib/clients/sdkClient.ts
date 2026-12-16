@@ -78,19 +78,30 @@ export class SDKClient {
   private readonly hederaNetwork: string;
 
   /**
+   * Whether the underlying SDK clients arm the SDK's self-re-arming network-update timer.
+   */
+  private readonly scheduleNetworkUpdate: boolean;
+
+  /**
    * Constructs an instance of the SDKClient and initializes various services and settings.
    *
    * @param hederaNetwork - The network name for Hedera services.
    * @param logger - The logger instance for logging information, warnings, and errors.
    * @param eventEmitter - The eventEmitter used for emitting and handling events within the class.
    * @param hbarLimitService - The HbarLimitService that tracks hbar expenses and limits.
+   * @param options - Optional settings.
+   * @param options.scheduleNetworkUpdate - Whether the SDK clients periodically refresh the address book (SDK
+   *   default: every 24h). Disable it for clients that are replaced before the update would run, so a replaced
+   *   client holds no timer. Defaults to `true`.
    */
   constructor(
     hederaNetwork: string,
     logger: Logger,
     private readonly eventEmitter: EventEmitter<TypedEvents>,
     hbarLimitService: HbarLimitService,
+    options: { scheduleNetworkUpdate?: boolean } = {},
   ) {
+    this.scheduleNetworkUpdate = options.scheduleNetworkUpdate ?? true;
     this.clientMain = this.createNewOperatorClient(logger, hederaNetwork);
     this.logger = logger;
     this.hederaNetwork = hederaNetwork;
@@ -136,10 +147,11 @@ export class SDKClient {
     const sdkLogLevel = ConfigService.get('SDK_LOG_LEVEL');
     const sdkDeadline = this.determineSdkDeadline(logger);
 
+    const clientProps = { scheduleNetworkUpdate: this.scheduleNetworkUpdate };
     const client =
       hederaNetwork in constants.CHAIN_IDS
-        ? Client.forName(hederaNetwork)
-        : Client.forNetwork(JSON.parse(hederaNetwork));
+        ? Client.forName(hederaNetwork, clientProps)
+        : Client.forNetwork(JSON.parse(hederaNetwork), clientProps);
 
     const operator = Utils.getOperator(logger);
     if (operator) {
@@ -161,6 +173,25 @@ export class SDKClient {
       .setMaxAttempts(sdkMaxAttempts)
       .setMaxExecutionTime(sdkDeadline)
       .setLogger(sdkLogger);
+  }
+
+  /**
+   * Closes the main client and every paymaster client: their gRPC channels, the scheduled network update
+   * timer and the mirror node transport. Requests still running on these clients fail, so call it only
+   * once no request uses this instance anymore.
+   */
+  public close(): void {
+    const clients = new Set<Client>([this.clientMain, ...this.paymasterClients.values()]);
+    for (const client of clients) {
+      if (client.isClientShutDown) {
+        continue;
+      }
+      try {
+        client.close();
+      } catch (e) {
+        this.logger.warn(e, 'Failed to close SDK client');
+      }
+    }
   }
 
   /**

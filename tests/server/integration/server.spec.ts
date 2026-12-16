@@ -13,6 +13,7 @@ const { ERROR_CODE } = serverTestConstants;
 import Axios, { type AxiosInstance, type AxiosResponse } from 'axios';
 import chai, { expect } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
+import fs from 'fs';
 import { type Server } from 'http';
 import type Koa from 'koa';
 import sinon from 'sinon';
@@ -317,6 +318,21 @@ describe('RPC Server', function () {
       expect(response, "OpenRPC endpoint: Should have 'data' property").to.have.property('data');
       const parsed = response.data;
       expect(parsed).to.have.property('openrpc');
+    });
+
+    it('should not read the OpenRPC document from disk on every /openrpc request', async function () {
+      const readFileSyncSpy = sinon.spy(fs, 'readFileSync');
+      try {
+        const first = await testClient.get('/openrpc');
+        const second = await testClient.get('/openrpc');
+
+        expect(second.status).to.eq(200);
+        expect(second.data).to.deep.equal(first.data);
+        const openRpcReads = readFileSyncSpy.getCalls().filter((call) => String(call.args[0]).endsWith('openrpc.json'));
+        expect(openRpcReads.length).to.be.at.most(1);
+      } finally {
+        readFileSyncSpy.restore();
+      }
     });
   });
 
