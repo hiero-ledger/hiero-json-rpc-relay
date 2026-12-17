@@ -5,6 +5,7 @@ import { expect, use } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 import sinon from 'sinon';
 
+import { predefined } from '../../../../src/relay';
 import { numberTo0x } from '../../../../src/relay/formatters';
 import { type MirrorNodeClient } from '../../../../src/relay/lib/clients';
 import type { ICacheClient } from '../../../../src/relay/lib/clients/cache/ICacheClient';
@@ -140,6 +141,28 @@ describe('@ethGetBalance using MirrorNode', async function () {
 
     const resBalance = await ethImpl.getBalance(CONTRACT_ADDRESS_1, blockHash, requestDetails);
     expect(resBalance).to.equal(DEF_HEX_BALANCE);
+  });
+
+  it('should return an error for a block number beyond the latest block and not cache it', async () => {
+    let latestBlockNumber = 10000;
+    restMock
+      .onGet(BLOCKS_LIMIT_ORDER_URL)
+      .reply(() => [
+        200,
+        JSON.stringify({ blocks: [{ ...MOCK_BLOCKS_FOR_BALANCE_RES.blocks[0], number: latestBlockNumber }] }),
+      ]);
+    restMock.onGet(`accounts/${CONTRACT_ADDRESS_1}?transactions=false`).reply(200, JSON.stringify(MOCK_BALANCE_RES));
+
+    // 0x2711 === 10001, one beyond the latest block
+    await expect(ethImpl.getBalance(CONTRACT_ADDRESS_1, '0x2711', requestDetails)).to.be.rejectedWith(
+      predefined.REQUEST_BEYOND_HEAD_BLOCK(10001, 10000).message,
+    );
+
+    // once the block is produced, the same call is answered instead of returning a cached error or balance
+    latestBlockNumber = 10001;
+    const balance = await ethImpl.getBalance(CONTRACT_ADDRESS_1, '0x2711', requestDetails);
+
+    expect(balance).to.equal(DEF_HEX_BALANCE);
   });
 
   it('should return balance from consensus node', async () => {
@@ -1002,6 +1025,59 @@ describe('@ethGetBalance using MirrorNode', async function () {
       if (!result.isLatest) {
         expect(result.latestBlock.timeStampTo).to.equal(latestBlockTimestampTo);
       }
+    });
+
+    it('throws REQUEST_BEYOND_HEAD_BLOCK when the requested block is one beyond the latest block', async () => {
+      // 0x2711 === 10001, one beyond the latest block (10000)
+      await expect(extractBlockNumberAndTimestamp('0x2711')).to.be.rejectedWith(
+        predefined.REQUEST_BEYOND_HEAD_BLOCK(10001, 10000).message,
+      );
+    });
+
+    it('throws REQUEST_BEYOND_HEAD_BLOCK when the requested block is far beyond the latest block', async () => {
+      const farBeyondLatest = 10000 + 100_000_000;
+
+      await expect(extractBlockNumberAndTimestamp(numberTo0x(farBeyondLatest))).to.be.rejectedWith(
+        predefined.REQUEST_BEYOND_HEAD_BLOCK(farBeyondLatest, 10000).message,
+      );
+    });
+
+    it('returns isLatest=true when the requested block is beyond a stale cached latest block but at the fresh one', async () => {
+      // the cached latest block (9999) lags the mirror node (10000)
+      await cacheService.set(constants.CACHE_KEY.ETH_BLOCK_NUMBER, '0x270f', constants.ETH_GET_BALANCE);
+
+      const result = await extractBlockNumberAndTimestamp(latestBlockHex);
+
+      expect(result.isLatest).to.equal(true);
+      expect(restMock.history.get.filter((request) => request.url === BLOCKS_LIMIT_ORDER_URL)).to.have.lengthOf(1);
+    });
+
+    it('throws REQUEST_BEYOND_HEAD_BLOCK when the requested block is beyond both the cached and the fresh latest block', async () => {
+      await cacheService.set(constants.CACHE_KEY.ETH_BLOCK_NUMBER, latestBlockHex, constants.ETH_GET_BALANCE);
+
+      await expect(extractBlockNumberAndTimestamp('0x2711')).to.be.rejectedWith(
+        predefined.REQUEST_BEYOND_HEAD_BLOCK(10001, 10000).message,
+      );
+      expect(restMock.history.get.filter((request) => request.url === BLOCKS_LIMIT_ORDER_URL)).to.have.lengthOf(1);
+    });
+
+    it('throws REQUEST_BEYOND_HEAD_BLOCK without refetching the latest block when the requested block is far beyond the cached one', async () => {
+      await cacheService.set(constants.CACHE_KEY.ETH_BLOCK_NUMBER, latestBlockHex, constants.ETH_GET_BALANCE);
+
+      // 0x2712 === 10002, two beyond the cached latest block, which can lag the mirror node by only about one
+      await expect(extractBlockNumberAndTimestamp('0x2712')).to.be.rejectedWith(
+        predefined.REQUEST_BEYOND_HEAD_BLOCK(10002, 10000).message,
+      );
+      expect(restMock.history.get.filter((request) => request.url === BLOCKS_LIMIT_ORDER_URL)).to.have.lengthOf(0);
+    });
+
+    it('does not refetch the latest block for a requested block at the cached latest block', async () => {
+      await cacheService.set(constants.CACHE_KEY.ETH_BLOCK_NUMBER, latestBlockHex, constants.ETH_GET_BALANCE);
+
+      const result = await extractBlockNumberAndTimestamp(latestBlockHex);
+
+      expect(result.isLatest).to.equal(true);
+      expect(restMock.history.get.filter((request) => request.url === BLOCKS_LIMIT_ORDER_URL)).to.have.lengthOf(0);
     });
   });
 

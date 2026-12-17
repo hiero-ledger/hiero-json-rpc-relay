@@ -152,14 +152,18 @@ export class AccountService implements IAccountService {
    * The flow is:
    *  1. Resolve the latest block (from cache or the mirror node).
    *  2. Resolve the requested block identifier (hash or number) to a block number.
-   *  3. If that block is within `LATEST_BLOCK_TOLERANCE` of the latest block, treat it as the tip
+   *  3. If that block is beyond the latest block, throw `REQUEST_BEYOND_HEAD_BLOCK`. A block within
+   *     `LATEST_BLOCK_TOLERANCE` of a cached latest block is first checked against a fresh one from the
+   *     mirror node, since the cache can lag by about a block.
+   *  4. If that block is within `LATEST_BLOCK_TOLERANCE` of the latest block, treat it as the tip
    *     and return `{ isLatest: true }`.
-   *  4. Otherwise return `{ isLatest: false }`, ensuring the latest block timestamp is populated for
+   *  5. Otherwise return `{ isLatest: false }`, ensuring the latest block timestamp is populated for
    *     the downstream historical balance calculation.
    *
    * @param blockNumberOrTagOrHash the block number or hash to resolve (never `latest`/`pending`;
    *   callers must short-circuit those tags before calling this method)
    * @param requestDetails the request details for logging and tracking
+   * @throws {JsonRpcError} `REQUEST_BEYOND_HEAD_BLOCK` when the requested block is beyond the latest block
    */
   public async extractBlockNumberAndTimestamp(
     blockNumberOrTagOrHash: string,
@@ -170,6 +174,19 @@ export class AccountService implements IAccountService {
     const requestedBlockNumber = isBlockHash(blockNumberOrTagOrHash)
       ? await this.getBlockNumberByHash(blockNumberOrTagOrHash, requestDetails)
       : Number(blockNumberOrTagOrHash);
+
+    if (requestedBlockNumber > Number(latestBlock.blockNumber)) {
+      // the cached latest block lags the mirror node by at most about a block, so only a block just past it may exist
+      const mayExist = requestedBlockNumber - Number(latestBlock.blockNumber) <= constants.LATEST_BLOCK_TOLERANCE;
+      if (latestBlock.timeStampTo === '0' && mayExist) {
+        latestBlock = await this.blockNumberTimestamp(constants.ETH_GET_BALANCE, requestDetails);
+      }
+
+      const latestBlockNumber = Number(latestBlock.blockNumber);
+      if (requestedBlockNumber > latestBlockNumber) {
+        throw predefined.REQUEST_BEYOND_HEAD_BLOCK(requestedBlockNumber, latestBlockNumber);
+      }
+    }
 
     const blockDiff = Number(latestBlock.blockNumber) - requestedBlockNumber;
     if (blockDiff <= constants.LATEST_BLOCK_TOLERANCE) {
