@@ -5,7 +5,6 @@ import { expect, use } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 import { AbiCoder, keccak256, type Transaction } from 'ethers';
 import { createStubInstance, type SinonSpyCall, type SinonStub, type SinonStubbedInstance, spy, stub } from 'sinon';
-import { v4 as uuid } from 'uuid';
 
 import { type Eth, JsonRpcError } from '../../../../src/relay';
 import { numberTo0x } from '../../../../src/relay/formatters';
@@ -85,7 +84,6 @@ describe('@ethEstimateGas Estimate Gas spec', async function () {
     from: '0x05fba803be258049a27b820088bab1cad2058871',
     data: '0x60806040523480156200001157600080fd5b50604051620019f4380380620019f48339818101604052810190620000379190620001fa565b818181600390816200004a9190620004ca565b5080600490816200005c9190620004ca565b5050505050620005b1565b6000604051905090565b600080fd5b600080fd5b600080fd5b600080fd5b6000601f19601f8301169050919050565b7f4e487b7100000000000000000000000000000000000000000000000000000000600052604160045260246000fd5b620000d08262000085565b810181811067ffffffffffffffff82111715620000f257620000f162000096565b5b80604052505',
   };
-  const id = uuid();
   const defaultGasOverride = constants.TX_DEFAULT_GAS_DEFAULT + 1;
   const simulationFailErrorMessage = 'Error occurred during transaction simulation';
 
@@ -517,7 +515,7 @@ describe('@ethEstimateGas Estimate Gas spec', async function () {
     };
     await mockContractCall(transaction, true, 400, contractCallResult, requestDetails);
 
-    await expect(ethImpl.estimateGas(transaction, id, undefined, requestDetails)).to.be.rejectedWith(
+    await expect(ethImpl.estimateGas(transaction, null, undefined, requestDetails)).to.be.rejectedWith(
       JsonRpcError,
       simulationFailErrorMessage,
     );
@@ -542,7 +540,7 @@ describe('@ethEstimateGas Estimate Gas spec', async function () {
       requestDetails,
     );
 
-    await expect(ethImpl.estimateGas(transaction, id, undefined, requestDetails))
+    await expect(ethImpl.estimateGas(transaction, null, undefined, requestDetails))
       .to.be.rejectedWith(JsonRpcError)
       .and.eventually.satisfy((error: JsonRpcError) => {
         expect(error.data).to.equal(
@@ -560,7 +558,7 @@ describe('@ethEstimateGas Estimate Gas spec', async function () {
         return numberTo0x(Precheck.transactionIntrinsicGasCost(transaction as Transaction));
       };
 
-      const result = await ethImpl.estimateGas(transaction, id, undefined, requestDetails);
+      const result = await ethImpl.estimateGas(transaction, null, undefined, requestDetails);
 
       expect(result).to.equal(numberTo0x(Precheck.transactionIntrinsicGasCost(transaction as Transaction)));
 
@@ -587,7 +585,7 @@ describe('@ethEstimateGas Estimate Gas spec', async function () {
       requestDetails,
     );
 
-    await expect(ethImpl.estimateGas(transaction, id, undefined, requestDetails))
+    await expect(ethImpl.estimateGas(transaction, null, undefined, requestDetails))
       .to.be.rejectedWith(JsonRpcError)
       .and.eventually.satisfy((error: JsonRpcError) => {
         expect(error.data).to.equal(
@@ -622,7 +620,7 @@ describe('@ethEstimateGas Estimate Gas spec', async function () {
       requestDetails,
     );
 
-    await expect(ethImpl.estimateGas(transaction, id, undefined, requestDetails))
+    await expect(ethImpl.estimateGas(transaction, null, undefined, requestDetails))
       .to.be.rejectedWith(JsonRpcError)
       .and.eventually.satisfy((error: JsonRpcError) => {
         expect(error.data).to.equal(encodedCustomError);
@@ -655,7 +653,7 @@ describe('@ethEstimateGas Estimate Gas spec', async function () {
       requestDetails,
     );
 
-    await expect(ethImpl.estimateGas(transaction, id, undefined, requestDetails))
+    await expect(ethImpl.estimateGas(transaction, null, undefined, requestDetails))
       .to.be.rejectedWith(JsonRpcError)
       .and.eventually.satisfy((error: JsonRpcError) => {
         expect(error.message).to.equal('execution reverted: CONTRACT_REVERT_EXECUTED, TOKEN_NOT_ASSOCIATED_TO_ACCOUNT');
@@ -687,7 +685,7 @@ describe('@ethEstimateGas Estimate Gas spec', async function () {
       requestDetails,
     );
 
-    await expect(ethImpl.estimateGas(transaction, id, undefined, requestDetails))
+    await expect(ethImpl.estimateGas(transaction, null, undefined, requestDetails))
       .to.be.rejectedWith(JsonRpcError)
       .and.eventually.satisfy((error: JsonRpcError) => {
         expect(error.data).to.equal(encodedGenericError);
@@ -1053,6 +1051,55 @@ describe('@ethEstimateGas Estimate Gas spec', async function () {
 
         expect(body).to.not.have.property('state_overrides');
       });
+    });
+  });
+
+  describe('block parameter', () => {
+    const callObject = { to: RECEIVER_ADDRESS, data: '0x01' };
+
+    const postedBody = async (blockParam: string | null): Promise<IContractCallRequest> => {
+      web3Mock.onPost('contracts/call').replyOnce(200, JSON.stringify({ result: '0x5208' }));
+      web3Mock.resetHistory();
+
+      await ethImpl.estimateGas({ ...callObject }, blockParam, undefined, requestDetails);
+
+      return JSON.parse(web3Mock.history.post[0].data);
+    };
+
+    it('sends a block number to the mirror node', async () => {
+      const body = await postedBody('0x97c10');
+
+      expect(body.block).to.equal('0x97c10');
+      expect(body.estimate).to.be.true;
+    });
+
+    it('sends a block tag to the mirror node', async () => {
+      const body = await postedBody('latest');
+
+      expect(body.block).to.equal('latest');
+    });
+
+    it('sends no block when the parameter is omitted', async () => {
+      const body = await postedBody(null);
+
+      expect(body).to.not.have.property('block');
+    });
+
+    it('rejects a block the mirror node does not know', async () => {
+      const unknownBlock = { _status: { messages: [{ message: 'Bad Request', detail: 'Unknown block number' }] } };
+      // like the mirror node: only a request at the unknown block is rejected
+      web3Mock.onPost('contracts/call').replyOnce((config) => {
+        const isAtUnknownBlock = JSON.parse(config.data).block === '0x5f5e0ff';
+        return isAtUnknownBlock ? [400, JSON.stringify(unknownBlock)] : [200, JSON.stringify({ result: '0x5208' })];
+      });
+
+      const error = await ethImpl
+        .estimateGas({ ...callObject }, '0x5f5e0ff', undefined, requestDetails)
+        .catch((e: JsonRpcError) => e);
+
+      expect(error).to.be.instanceOf(JsonRpcError);
+      expect((error as JsonRpcError).code).to.equal(predefined.COULD_NOT_SIMULATE_TRANSACTION('').code);
+      expect((error as JsonRpcError).message).to.contain('Unknown block number');
     });
   });
 });
