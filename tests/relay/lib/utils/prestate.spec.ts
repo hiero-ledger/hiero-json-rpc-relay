@@ -216,6 +216,7 @@ describe('mapPrestateDiffResponse', function () {
   const changedSlot = '0x0000000000000000000000000000000000000000000000000000000000000001';
   const readSlot = '0x0000000000000000000000000000000000000000000000000000000000000002';
   const clearedSlot = '0x0000000000000000000000000000000000000000000000000000000000000003';
+  const newSlot = '0x0000000000000000000000000000000000000000000000000000000000000004';
   const zero = '0x0000000000000000000000000000000000000000000000000000000000000000';
   const one = '0x0000000000000000000000000000000000000000000000000000000000000001';
   const seven = '0x0000000000000000000000000000000000000000000000000000000000000007';
@@ -298,6 +299,18 @@ describe('mapPrestateDiffResponse', function () {
 
     expect(result.pre[contractAddress].storage).to.deep.equal({ [clearedSlot]: one });
     expect(result.post[contractAddress]).to.deep.equal({});
+  });
+
+  it('shows a slot written for the first time in post only', function () {
+    const response: IPrestateResponse = {
+      pre: [{ ...contractPre, storage: { [newSlot]: zero } }],
+      post: [{ ...unchanged, address: contractAddress, storage: { [newSlot]: seven } }],
+    };
+
+    const result = mapPrestateDiffResponse(response);
+
+    expect(result.pre[contractAddress].storage).to.deep.equal({});
+    expect(result.post[contractAddress]).to.deep.equal({ storage: { [newSlot]: seven } });
   });
 
   it('keeps an account created by the transaction in post only', function () {

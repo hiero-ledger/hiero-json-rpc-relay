@@ -128,8 +128,9 @@ const omitZeroSlots = (storage: Record<string, string>): Record<string, string> 
  * Maps a mirror node diff mode response onto geth's `{ pre, post }` shape.
  *
  * The mirror node keeps every touched slot in `pre` and reports a slot written to zero in `post`. Geth keeps
- * only the slots that changed in `pre` and leaves zero-valued slots out of `post`, so a cleared slot shows in
- * `pre` alone. Accounts in `pre` without a `post` entry were deleted and keep their full state.
+ * only the slots that changed in `pre` and leaves zero-valued slots out of both sides, so a cleared slot shows in
+ * `pre` alone and a first write in `post` alone. Accounts in `pre` without a `post` entry were deleted and keep
+ * their full state.
  *
  * @param response - The response of the mirror node prestate endpoint in diff mode.
  * @returns The changed accounts before the transaction, and only what changed after it.
@@ -149,7 +150,7 @@ export const mapPrestateDiffResponse = (response: IPrestateResponse): PrestateDi
     const preStorage = pre[address]?.storage;
 
     if (preStorage) {
-      pre[address] = { ...pre[address], storage: pickSlots(preStorage, changedSlots) };
+      pre[address] = { ...pre[address], storage: omitZeroSlots(pickSlots(preStorage, changedSlots)) };
     }
 
     if (state.storage) {
