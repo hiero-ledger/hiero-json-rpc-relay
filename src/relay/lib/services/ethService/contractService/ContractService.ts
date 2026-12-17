@@ -173,7 +173,7 @@ export class ContractService implements IContractService {
    * Estimates the amount of gas required to execute a contract call.
    *
    * @param {IContractCallRequest} transaction - The transaction data for the contract call.
-   * @param {string | null} blockParam - Optional block parameter to specify the block to estimate gas for.
+   * @param {string | null} blockParam - Block number or tag to estimate at; when omitted, the mirror node uses `latest`.
    * @param {RequestDetails} requestDetails - The details of the request for logging and tracking.
    * @param {StateOverrideSet} [stateOverride] - Account state to replace for the duration of the estimate
    * @returns {Promise<string>} A promise that resolves to the estimated gas in hexadecimal format or a JsonRpcError.
@@ -184,9 +184,15 @@ export class ContractService implements IContractService {
     requestDetails: RequestDetails,
     stateOverride?: StateOverrideSet,
   ): Promise<string> {
+    const blockNumberOrTag = blockParam || null;
     try {
       this.rejectBlacklistedContract(transaction.to);
-      const response = await this.estimateGasFromMirrorNode(transaction, requestDetails, stateOverride);
+      const response = await this.estimateGasFromMirrorNode(
+        transaction,
+        blockNumberOrTag,
+        requestDetails,
+        stateOverride,
+      );
 
       if (!response?.result) {
         if (this.logger.isLevelEnabled('debug')) {
@@ -508,17 +514,20 @@ export class ContractService implements IContractService {
    * Executes an estimate contract call gas request in the mirror node.
    *
    * @param {IContractCallRequest} transaction The transaction data for the contract call.
+   * @param {string | null} block The block number or tag to estimate at; `null` lets the mirror node use `latest`.
    * @param {RequestDetails} requestDetails The request details for logging and tracking.
+   * @param {StateOverrideSet} [stateOverride] Account state to replace for the duration of the estimate
    * @returns {Promise<IContractCallResponse>} the response from the mirror node
    */
   private async estimateGasFromMirrorNode(
     transaction: IContractCallRequest,
+    block: string | null,
     requestDetails: RequestDetails,
     stateOverride?: StateOverrideSet,
   ): Promise<IContractCallResponse | null> {
     await this.contractCallFormat(transaction, requestDetails);
     this.applyStateOverrides(transaction, stateOverride);
-    const callData = { ...transaction, estimate: true };
+    const callData = { ...transaction, estimate: true, ...(block !== null ? { block } : {}) };
     return this.mirrorNodeClient.postContractCall(callData, requestDetails);
   }
 
