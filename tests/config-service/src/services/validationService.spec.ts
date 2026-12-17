@@ -332,6 +332,11 @@ describe('ValidationService tests', async function () {
         reject: [-1, 1.5, NaN],
       },
       {
+        key: 'DEBUG_TRACE_BLOCK_PRESTATE_CONCURRENCY',
+        accept: [1, 50, 200],
+        reject: [0, -1, 1.5, NaN],
+      },
+      {
         key: 'ETH_GET_LOGS_RELAY_MAX_RESPONSE_SIZE',
         accept: [1, 52_428_800],
         reject: [0, -1, 1.5, NaN],

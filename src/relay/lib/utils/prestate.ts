@@ -14,6 +14,7 @@ import type {
   IPrestateTracerConfig,
   PrestateDiffResult,
 } from '../types';
+import type { MirrorNodeContractResultStateChange } from '../types/mirrorNode';
 
 /**
  * Converts a single mirror node account trace into the tracer's entity state.
@@ -51,6 +52,30 @@ export const mapPrestateResponse = (response: IPrestateResponse): EntityTraceSta
   }
 
   return result;
+};
+
+/**
+ * Builds a contract's storage before a transaction from the transaction's state changes.
+ *
+ * @param stateChanges - The slots the transaction read or wrote, of every contract it touched.
+ * @param contractId - The contract to build the storage of.
+ * @returns The touched slots of the contract, each with its value before the transaction.
+ */
+export const storageFromStateChanges = (
+  stateChanges: MirrorNodeContractResultStateChange[],
+  contractId: string,
+): Record<string, string> => {
+  const storage: Record<string, string> = {};
+
+  for (const stateChange of stateChanges) {
+    if (stateChange.contract_id !== contractId) {
+      continue;
+    }
+
+    storage[stateChange.slot] = stateChange.value_read ?? constants.ZERO_HEX_32_BYTE;
+  }
+
+  return storage;
 };
 
 /**
