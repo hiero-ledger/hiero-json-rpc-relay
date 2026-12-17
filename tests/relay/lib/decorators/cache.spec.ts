@@ -99,6 +99,22 @@ describe('cache decorator', () => {
       expect(cacheService.set.notCalled).to.be.true;
     });
 
+    it('should not cache result if a skipNamedParams field is missing', async () => {
+      const instance = createDecoratedMethod({
+        skipNamedParams: [
+          {
+            index: '0',
+            fields: [{ name: 'fromBlock', value: 'latest' }],
+          },
+        ],
+      });
+      cacheService.getAsync.resolves(null);
+
+      await instance.testMethod({}, 'another', requestDetails);
+
+      expect(cacheService.set.notCalled).to.be.true;
+    });
+
     it('should use custom TTL if provided', async () => {
       const instance = createDecoratedMethod({ ttl: 555 });
       cacheService.getAsync.resolves(null);
@@ -207,6 +223,94 @@ describe('cache decorator', () => {
         },
       ];
       const result = __test__.__private.shouldSkipCachingForNamedParams(args, params);
+      expect(result).to.be.true;
+    });
+
+    it('should return true if a listed field is missing', () => {
+      const args = [{ fromBlock: '0x10' }];
+      const params = [
+        {
+          index: '0',
+          fields: [
+            { name: 'fromBlock', value: 'latest' },
+            { name: 'toBlock', value: 'latest' },
+          ],
+        },
+      ];
+
+      const result = __test__.__private.shouldSkipCachingForNamedParams(args, params);
+
+      expect(result).to.be.true;
+    });
+
+    it('should return true if a listed field is explicitly undefined', () => {
+      const args = [{ fromBlock: '0x10', toBlock: undefined }];
+      const params = [
+        {
+          index: '0',
+          fields: [
+            { name: 'fromBlock', value: 'latest' },
+            { name: 'toBlock', value: 'latest' },
+          ],
+        },
+      ];
+
+      const result = __test__.__private.shouldSkipCachingForNamedParams(args, params);
+
+      expect(result).to.be.true;
+    });
+
+    it('should return false if listed fields are missing and the allowMissingFieldsWhenSet field is set', () => {
+      const args = [{ blockHash: '0xabc' }];
+      const params = [
+        {
+          index: '0',
+          fields: [
+            { name: 'fromBlock', value: 'latest' },
+            { name: 'toBlock', value: 'latest' },
+          ],
+          allowMissingFieldsWhenSet: 'blockHash',
+        },
+      ];
+
+      const result = __test__.__private.shouldSkipCachingForNamedParams(args, params);
+
+      expect(result).to.be.false;
+    });
+
+    it('should return true if listed fields are missing and the allowMissingFieldsWhenSet field is not set', () => {
+      const args = [{ address: '0xabc' }];
+      const params = [
+        {
+          index: '0',
+          fields: [
+            { name: 'fromBlock', value: 'latest' },
+            { name: 'toBlock', value: 'latest' },
+          ],
+          allowMissingFieldsWhenSet: 'blockHash',
+        },
+      ];
+
+      const result = __test__.__private.shouldSkipCachingForNamedParams(args, params);
+
+      expect(result).to.be.true;
+    });
+
+    it('should return true if a field matches a skip value even when the allowMissingFieldsWhenSet field is set', () => {
+      const args = [{ blockHash: '0xabc', toBlock: 'latest' }];
+      const params = [
+        {
+          index: '0',
+          fields: [
+            { name: 'fromBlock', value: 'latest' },
+            { name: 'toBlock', value: 'latest' },
+          ],
+          allowMissingFieldsWhenSet: 'blockHash',
+        },
+      ];
+
+      const result = __test__.__private.shouldSkipCachingForNamedParams(args, params);
+
       expect(result).to.be.true;
     });
   });
