@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { FileId } from '@hiero-ledger/sdk';
 import { expect } from 'chai';
 import pino from 'pino';
 import { register, Registry } from 'prom-client';
+import sinon from 'sinon';
 
 import { ConfigService } from '../../../src/config-service/services';
 import { SDKClient } from '../../../src/relay/lib/clients';
@@ -27,6 +29,7 @@ interface HAPIServiceTest extends HAPIService {
   resetDuration: HAPIService['resetDuration'];
   errorCodes: HAPIService['errorCodes'];
   isReinitEnabled: HAPIService['isReinitEnabled'];
+  scheduleNetworkUpdate: HAPIService['scheduleNetworkUpdate'];
 }
 
 describe('HAPI Service', async function () {
@@ -187,4 +190,107 @@ describe('HAPI Service', async function () {
       });
     },
   );
+  describe('closing replaced SDK clients', () => {
+    let closeSpy: sinon.SinonSpy;
+
+    beforeEach(() => {
+      closeSpy = sinon.spy(SDKClient.prototype, 'close');
+    });
+
+    afterEach(() => {
+      sinon.restore();
+    });
+
+    const closedClients = (): SDKClient[] => closeSpy.getCalls().map((call) => call.thisValue as SDKClient);
+
+    it('should close the replaced client right away when no request is running on it', async function () {
+      const hapiService = new HAPIService(logger, registry, hbarLimitService) as unknown as HAPIServiceTest;
+
+      const oldSDKInstance = hapiService.getSDKClient();
+      hapiService.decrementErrorCounter(errorStatus);
+      const newSDKInstance = hapiService.getSDKClient();
+
+      expect(oldSDKInstance).to.not.be.equal(newSDKInstance);
+      expect(closedClients()).to.deep.equal([oldSDKInstance]);
+    });
+
+    for (const outcome of ['resolves', 'rejects'] as const) {
+      it(`should close the replaced client only after its running request ${outcome}`, async function () {
+        let settle!: () => void;
+        const pending = new Promise<void>((resolve, reject) => {
+          settle = outcome === 'resolves' ? resolve : (): void => reject(new Error('request failed'));
+        });
+        sinon.stub(SDKClient.prototype, 'deleteFile').returns(pending);
+
+        const hapiService = new HAPIService(logger, registry, hbarLimitService) as unknown as HAPIServiceTest;
+        const request = hapiService.deleteFile(FileId.fromString('0.0.1001'), requestDetails, 'test', '0x');
+        const oldSDKInstance = hapiService['client'];
+
+        hapiService.decrementErrorCounter(errorStatus);
+        const newSDKInstance = hapiService.getSDKClient();
+
+        expect(newSDKInstance).to.not.be.equal(oldSDKInstance);
+        expect(closeSpy.called).to.be.false;
+
+        settle();
+        await request.catch(() => undefined);
+
+        expect(closedClients()).to.deep.equal([oldSDKInstance]);
+      });
+    }
+
+    it('should not close the current client when a request on it finishes', async function () {
+      sinon.stub(SDKClient.prototype, 'deleteFile').resolves();
+      const hapiService = new HAPIService(logger, registry, hbarLimitService) as unknown as HAPIServiceTest;
+
+      await hapiService.deleteFile(FileId.fromString('0.0.1001'), requestDetails, 'test', '0x');
+
+      expect(closeSpy.called).to.be.false;
+      expect(hapiService['inFlightRequests'].size).to.eq(0);
+    });
+
+    it('should close the replaced client only after the last of several running requests settles', async function () {
+      const settlers: (() => void)[] = [];
+      sinon
+        .stub(SDKClient.prototype, 'deleteFile')
+        .callsFake(() => new Promise<void>((resolve) => settlers.push(resolve)));
+
+      const hapiService = new HAPIService(logger, registry, hbarLimitService) as unknown as HAPIServiceTest;
+      const oldSDKInstance = hapiService['client'];
+      const first = hapiService.deleteFile(FileId.fromString('0.0.1001'), requestDetails, 'test', '0x');
+      const second = hapiService.deleteFile(FileId.fromString('0.0.1002'), requestDetails, 'test', '0x');
+
+      hapiService.decrementErrorCounter(errorStatus);
+      hapiService.getSDKClient();
+
+      settlers[0]();
+      await first;
+      expect(closeSpy.called).to.be.false;
+
+      settlers[1]();
+      await second;
+      expect(closedClients()).to.deep.equal([oldSDKInstance]);
+    });
+  });
+
+  describe('SDK network update timer', () => {
+    withOverriddenEnvsInMochaTest({ HAPI_CLIENT_DURATION_RESET: 3600000 }, () => {
+      it('should not schedule network updates when the client is replaced before the SDK update period', () => {
+        const hapiService = new HAPIService(logger, registry, hbarLimitService) as unknown as HAPIServiceTest;
+        expect(hapiService.scheduleNetworkUpdate).to.be.false;
+      });
+    });
+
+    withOverriddenEnvsInMochaTest({ HAPI_CLIENT_DURATION_RESET: 2 * 24 * 60 * 60 * 1000 }, () => {
+      it('should schedule network updates when the time reset is longer than the SDK update period', () => {
+        const hapiService = new HAPIService(logger, registry, hbarLimitService) as unknown as HAPIServiceTest;
+        expect(hapiService.scheduleNetworkUpdate).to.be.true;
+      });
+    });
+
+    it('should schedule network updates when the time reset is disabled', () => {
+      const hapiService = new HAPIService(logger, registry, hbarLimitService) as unknown as HAPIServiceTest;
+      expect(hapiService.scheduleNetworkUpdate).to.be.true;
+    });
+  });
 });
