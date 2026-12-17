@@ -89,6 +89,27 @@ export default class HAPIService {
   private readonly clientResetCounter: Counter;
 
   /**
+   * Number of requests still running on each SDK client. A client is listed only while it has at least one.
+   */
+  private readonly inFlightRequests = new Map<SDKClient, number>();
+
+  /**
+   * Replaced SDK clients that still had requests running when they were replaced. Each one is closed when its
+   * last request settles.
+   */
+  private readonly retiredClients = new Set<SDKClient>();
+
+  /**
+   * The SDK's address book refresh period. A client replaced sooner than this does not need the refresh timer.
+   */
+  private static readonly SDK_NETWORK_UPDATE_PERIOD_MS = 24 * 60 * 60 * 1000;
+
+  /**
+   * Whether new SDK clients arm the SDK's network update timer.
+   */
+  private readonly scheduleNetworkUpdate: boolean;
+
+  /**
    * Constructs an instance of the class, initializes configuration settings, and sets up various services.
    *
    * @param logger - The logger instance used for logging.
@@ -100,8 +121,6 @@ export default class HAPIService {
     this.hbarLimitService = hbarLimitService;
     this.eventEmitter = new EventEmitter<TypedEvents>();
     this.hederaNetwork = ConfigService.get('HEDERA_NETWORK').toLowerCase();
-
-    this.client = this.initSDKClient();
 
     const currentDateNow = Date.now();
     this.initialTransactionCount = ConfigService.get('HAPI_CLIENT_TRANSACTION_RESET');
@@ -119,6 +138,16 @@ export default class HAPIService {
       this.isReinitEnabled = false;
     }
     this.shouldReset = false;
+
+    // A client that is replaced hourly never reaches the SDK's 24h address book refresh, so it does not need the
+    // timer. Keep the refresh for clients that can live longer.
+    this.scheduleNetworkUpdate = !(
+      this.isReinitEnabled &&
+      !this.isTimeResetDisabled &&
+      this.initialResetDuration < HAPIService.SDK_NETWORK_UPDATE_PERIOD_MS
+    );
+
+    this.client = this.initSDKClient();
 
     this.clientResetCounter = new MetricsFactory(register).counter(METRICS.consensusNode.clientResets);
   }
@@ -166,12 +195,48 @@ export default class HAPIService {
   private resetClient(): void {
     this.clientResetCounter.labels(this.transactionCount.toString(), this.errorCodes.toString()).inc(1);
 
+    const replacedClient = this.client;
     this.client = this.initSDKClient();
+    this.retireClient(replacedClient);
 
     // Reset all counters with predefined configuration.
     this.transactionCount = this.initialTransactionCount;
     this.resetDuration = Date.now() + this.initialResetDuration;
     this.shouldReset = false;
+  }
+
+  /**
+   * Releases a replaced SDK client. Closing it right away would break the requests still running on it, so
+   * a client with requests in flight is closed when the last of them settles.
+   */
+  private retireClient(client: SDKClient): void {
+    if (this.inFlightRequests.has(client)) {
+      this.retiredClients.add(client);
+    } else {
+      client.close();
+    }
+  }
+
+  /**
+   * Runs an operation on the current SDK client and keeps that client open until the operation settles,
+   * even if the client is replaced in the meantime.
+   */
+  private async withSDKClient<T>(operation: (client: SDKClient) => Promise<T>): Promise<T> {
+    const client = this.getSDKClient();
+    this.inFlightRequests.set(client, (this.inFlightRequests.get(client) ?? 0) + 1);
+    try {
+      return await operation(client);
+    } finally {
+      const remaining = this.inFlightRequests.get(client)! - 1;
+      if (remaining > 0) {
+        this.inFlightRequests.set(client, remaining);
+      } else {
+        this.inFlightRequests.delete(client);
+        if (this.retiredClients.delete(client)) {
+          client.close();
+        }
+      }
+    }
   }
 
   /**
@@ -184,6 +249,7 @@ export default class HAPIService {
       this.logger.child({ module: `consensus-node` }),
       this.eventEmitter,
       this.hbarLimitService,
+      { scheduleNetworkUpdate: this.scheduleNetworkUpdate },
     );
   }
 
@@ -237,13 +303,15 @@ export default class HAPIService {
     networkGasPriceInWeiBars: number,
     getExchangeRateInCents: () => Promise<number>,
   ): Promise<{ txResponse: TransactionResponse; fileId: FileId | null }> {
-    return this.getSDKClient().submitEthereumTransaction(
-      transactionBuffer,
-      callerName,
-      requestDetails,
-      originalCallerAddress,
-      networkGasPriceInWeiBars,
-      getExchangeRateInCents,
+    return this.withSDKClient((client) =>
+      client.submitEthereumTransaction(
+        transactionBuffer,
+        callerName,
+        requestDetails,
+        originalCallerAddress,
+        networkGasPriceInWeiBars,
+        getExchangeRateInCents,
+      ),
     );
   }
 
@@ -258,7 +326,7 @@ export default class HAPIService {
     callerName: string,
     originalCallerAddress: string,
   ): Promise<void> {
-    return this.getSDKClient().deleteFile(fileId, requestDetails, callerName, originalCallerAddress);
+    return this.withSDKClient((client) => client.deleteFile(fileId, requestDetails, callerName, originalCallerAddress));
   }
 
   /**
@@ -271,6 +339,8 @@ export default class HAPIService {
     txConstructorName: string,
     operatorAccountId: string,
   ): Promise<ITransactionRecordMetric> {
-    return this.getSDKClient().getTransactionRecordMetrics(transactionId, txConstructorName, operatorAccountId);
+    return this.withSDKClient((client) =>
+      client.getTransactionRecordMetrics(transactionId, txConstructorName, operatorAccountId),
+    );
   }
 }

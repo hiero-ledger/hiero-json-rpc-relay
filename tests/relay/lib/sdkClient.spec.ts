@@ -15,6 +15,7 @@ import {
   FileInfoQuery,
   Hbar,
   PrecheckStatusError,
+  PrivateKey,
   Query,
   ReceiptStatusError,
   Status,
@@ -219,6 +220,82 @@ describe('SdkClient', async function () {
           expect((e as Error).message).to.eq('Invalid OPERATOR_KEY_FORMAT provided: BAD_FORMAT');
         }
       });
+    });
+  });
+
+  describe('close', () => {
+    let closeSpy: sinon.SinonSpy;
+
+    beforeEach(() => {
+      closeSpy = sinon.spy(Client.prototype, 'close');
+    });
+
+    afterEach(() => {
+      closeSpy.restore();
+    });
+
+    const newSDKClient = (options?: { scheduleNetworkUpdate?: boolean }): SDKClientTest =>
+      new SDKClient(
+        ConfigService.get('HEDERA_NETWORK')!,
+        logger,
+        new EventEmitter<TypedEvents>(),
+        hbarLimitService,
+        options,
+      ) as unknown as SDKClientTest;
+
+    it('should close the main client once, even though it is also registered as a paymaster client', () => {
+      const client = newSDKClient();
+
+      client.close();
+
+      expect(closeSpy.callCount).to.eq(1);
+      expect(client.clientMain.isClientShutDown).to.be.true;
+    });
+
+    withOverriddenEnvsInMochaTest(
+      {
+        PAYMASTER_ACCOUNTS: [['0.0.1234', 'HEX_ECDSA', `0x${PrivateKey.generateECDSA().toStringRaw()}`, '14']],
+      },
+      () => {
+        it('should close the main client and every paymaster client', () => {
+          const client = newSDKClient();
+          const paymasterClient = client['paymasterClients'].get('0.0.1234')!;
+          expect(paymasterClient).to.not.equal(client.clientMain);
+
+          client.close();
+
+          expect(closeSpy.callCount).to.eq(2);
+          expect(client.clientMain.isClientShutDown).to.be.true;
+          expect(paymasterClient.isClientShutDown).to.be.true;
+        });
+      },
+    );
+
+    it('should not close a client twice', () => {
+      const client = newSDKClient();
+
+      client.close();
+      client.close();
+
+      expect(closeSpy.callCount).to.eq(1);
+    });
+
+    it('should arm the SDK network update timer by default', () => {
+      const client = newSDKClient();
+      try {
+        expect(client.clientMain['_timer']).to.not.be.undefined;
+      } finally {
+        client.close();
+      }
+    });
+
+    it('should not arm the SDK network update timer when scheduleNetworkUpdate is false', () => {
+      const client = newSDKClient({ scheduleNetworkUpdate: false });
+      try {
+        expect(client.clientMain['_timer']).to.be.undefined;
+      } finally {
+        client.close();
+      }
     });
   });
 

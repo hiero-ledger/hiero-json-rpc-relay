@@ -10788,6 +10788,131 @@
           ],
           "title": "Mirror Node Log Limiter Wait p95 (ms)",
           "type": "timeseries"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "grafanacloud-prom"
+          },
+          "description": "Green: Mirror Node timeouts per minute across all relay pods. Yellow: CPU throttling % of the most throttled relay pod. Blue: % of time the most affected pod had event loop lag > 1s. Mixed units on one axis (count/min and %).",
+          "fieldConfig": {
+            "defaults": {
+              "custom": {
+                "drawStyle": "line",
+                "fillOpacity": 0,
+                "lineWidth": 1,
+                "pointSize": 4,
+                "showPoints": "always",
+                "spanNulls": false
+              },
+              "min": 0,
+              "unit": "none"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "MN timeouts per minute (all relay pods)"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "fixedColor": "green",
+                      "mode": "fixed"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "CPU throttled % (most throttled pod)"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "fixedColor": "yellow",
+                      "mode": "fixed"
+                    }
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "% of time with event loop lag > 1s (most affected pod)"
+                },
+                "properties": [
+                  {
+                    "id": "color",
+                    "value": {
+                      "fixedColor": "blue",
+                      "mode": "fixed"
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "h": 10,
+            "w": 24,
+            "x": 0,
+            "y": 1352
+          },
+          "id": 191,
+          "interval": "5m",
+          "maxDataPoints": 100,
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "none"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "grafanacloud-prom"
+              },
+              "editorMode": "code",
+              "expr": "sum(rate(rpc_relay_mirror_node_timeout_count{namespace=\"$namespace\",pod=~\"$namespace-hashio-.*\"}[$__rate_interval])) * 60",
+              "legendFormat": "MN timeouts per minute (all relay pods)",
+              "range": true,
+              "refId": "A"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "grafanacloud-prom"
+              },
+              "editorMode": "code",
+              "expr": "100 * max(sum by (pod) (rate(container_cpu_cfs_throttled_periods_total{namespace=\"$namespace\",pod=~\"$namespace-hashio-.*\",container=\"hedera-json-rpc-relay\"}[$__rate_interval])) / sum by (pod) (rate(container_cpu_cfs_periods_total{namespace=\"$namespace\",pod=~\"$namespace-hashio-.*\",container=\"hedera-json-rpc-relay\"}[$__rate_interval])))",
+              "legendFormat": "CPU throttled % (most throttled pod)",
+              "range": true,
+              "refId": "B"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "grafanacloud-prom"
+              },
+              "editorMode": "code",
+              "expr": "100 * max(avg_over_time((max by (pod) (rpc_relay_nodejs_eventloop_lag_max_seconds{namespace=\"$namespace\",pod=~\"$namespace-hashio-.*\"}) > bool 1)[$__interval:1m]))",
+              "legendFormat": "% of time with event loop lag > 1s (most affected pod)",
+              "range": true,
+              "refId": "C"
+            }
+          ],
+          "title": "MN timeouts vs CPU throttling & event loop lag",
+          "type": "timeseries"
         }
       ],
       "title": "Mirror Node Details - Volume, RPS, Usage and Latency",

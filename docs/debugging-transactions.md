@@ -638,8 +638,8 @@ Pass options in `tracerConfig`, as in geth. They apply to `debug_traceTransactio
 
 With `diffMode: true` the response holds two maps: `pre`, the accounts the transaction changed as they were before it,
 and `post`, only the fields that changed, with their new values. As in geth, unchanged accounts and slots are left out,
-a slot written to zero appears in `pre` only, an account the transaction created appears in `post` only, and one it
-deleted appears in `pre` only.
+a slot written to zero appears in `pre` only, a slot written for the first time appears in `post` only, an account
+the transaction created appears in `post` only, and one it deleted appears in `pre` only.
 
 ```json
 {

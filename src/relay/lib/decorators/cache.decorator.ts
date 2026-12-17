@@ -19,6 +19,8 @@ interface CacheNamedParam {
 interface CacheNamedParams {
   index: string;
   fields: CacheNamedParam[];
+  // a missing field does not skip caching when this field is set (e.g. `blockHash` on a logs filter)
+  allowMissingFieldsWhenSet?: string;
 }
 
 interface CacheOptions {
@@ -108,11 +110,12 @@ const shouldSkipCachingForSingleParams = (args: unknown[], params: CacheSinglePa
  * Determines whether caching should be skipped based on field-level conditions within specific argument objects. For each
  * item in 'params', the function inspects a corresponding argument at the specified 'index' in 'args'. It builds
  * a list of field-based skip conditions and checks if any of the fields in the input argument match any of the provided
- * values (supports multiple values via pipe '|' separators).
+ * values (supports multiple values via pipe '|' separators). A missing field also skips caching, unless the input sets
+ * the field named by `allowMissingFieldsWhenSet`.
  *
  * @param args - The function's arguments object, where values are accessed by index.
  * @param params - An array of `CacheNamedParams` defining which arguments and which fields to inspect.
- * @returns `true` if any field value matches a skip condition; otherwise, `false`.
+ * @returns `true` if any field value matches a skip condition or is missing; otherwise, `false`.
  *
  * @example
  *   [{
@@ -122,12 +125,16 @@ const shouldSkipCachingForSingleParams = (args: unknown[], params: CacheSinglePa
  *     }, {
  *       name: 'toBlock', value: 'safe|finalized'
  *     }],
+ *     allowMissingFieldsWhenSet: 'blockHash',
  *   }]
  */
 const shouldSkipCachingForNamedParams = (args: unknown[], params: CacheNamedParams[] = []): boolean => {
-  for (const { index, fields } of params) {
+  for (const { index, fields, allowMissingFieldsWhenSet } of params) {
     // the named-params variant only ever targets an object argument (e.g. the `eth_getLogs` filter)
     const input = args[Number(index)] as Record<string, unknown>;
+
+    const areMissingFieldsAllowed =
+      allowMissingFieldsWhenSet !== undefined && input[allowMissingFieldsWhenSet] !== undefined;
 
     // build a map from field names to their match values
     const skipList: Record<string, string> = Object.fromEntries(fields.map(({ name, value }) => [name, value]));
@@ -138,6 +145,11 @@ const shouldSkipCachingForNamedParams = (args: unknown[], params: CacheNamedPara
       const allowedValues = value.split('|');
       // get the actual value from the input object
       const actualValue = input[key];
+
+      // a missing field falls back to a default (e.g. `latest`), so the result can change
+      if (actualValue === undefined && !areMissingFieldsAllowed) {
+        return true;
+      }
 
       // if the actual value is one of the values that should skip caching, return true
       if (allowedValues.some((allowedValue) => allowedValue === actualValue)) {

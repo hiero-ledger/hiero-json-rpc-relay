@@ -176,6 +176,18 @@ describe('@release @protocol-acceptance @protocol-acceptance-account-service eth
         expect(res).to.eq(ethers.toQuantity(ONE_WEIBAR));
       });
 
+      it('should return an error when "eth_getBalance" is called with a block number beyond the latest block', async () => {
+        const latestBlock = (await mirrorNode.get(`/blocks?limit=1&order=desc`)).blocks[0];
+        const response = await client.callRaw(METHOD_NAME, [
+          getBalanceContractAddress,
+          numberTo0x(latestBlock.number + 100),
+        ]);
+
+        expect(response.error).to.exist;
+        expect(response.error!.code).to.eq(-32000);
+        expect(response.error!.message).to.include('Request beyond head block');
+      });
+
       it('@release should execute "eth_getBalance" with block number in the last 15 minutes', async () => {
         // Wait until latest - 2 reaches the funding block, because an earlier block correctly has a zero balance.
         let earlierBlockNumber = 0;
