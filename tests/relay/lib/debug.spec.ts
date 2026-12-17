@@ -1681,6 +1681,7 @@ describe('Debug API Test Suite', async function () {
         });
 
         it('should trace block with CallTracer and return empty trace for WRONG_NONCE results', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
           sinon
             .stub(mirrorNodeInstance, 'getContractResultWithRetry')
             .resolves([contractResult1, contractResult2, contractResultWrongNonce]);
@@ -1706,7 +1707,32 @@ describe('Debug API Test Suite', async function () {
           expect(result[2]).to.deep.equal({ txHash: contractResultWrongNonce.hash, result: emptyCallTracerResult });
         });
 
+        it('should fail the block trace and cache nothing when the actions of one transaction cannot be fetched', async function () {
+          const actionsError = new Error('Failed to fetch the actions');
+
+          sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves([contractResult1, contractResult2]);
+          sinon
+            .stub(mirrorNodeInstance, 'getContractsResultsActions')
+            .withArgs(contractResult1.hash, sinon.match.any)
+            .resolves([])
+            .withArgs(contractResult2.hash, sinon.match.any)
+            .rejects(actionsError);
+          const callTracerStub = sinon.stub(debugService, 'callTracer').resolves(callTracerResult1);
+
+          await expect(
+            debugService.traceBlockByNumber(
+              blockNumber,
+              { tracer: TracerType.CallTracer, tracerConfig: { onlyTopCall: false } },
+              requestDetails,
+            ),
+          ).to.be.rejected;
+
+          expect(callTracerStub.called).to.be.false;
+          expect((cacheService.set as sinon.SinonStub).called).to.be.false;
+        });
+
         it('should trace block with CallTracer and return empty trace for MAX_GAS_LIMIT_EXCEEDED results', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
           sinon
             .stub(mirrorNodeInstance, 'getContractResultWithRetry')
             .resolves([contractResult1, contractResult2, contractResultMaxGasLimitExceeded]);
@@ -1742,6 +1768,7 @@ describe('Debug API Test Suite', async function () {
         });
 
         it('should use default CallTracer when no tracer is specified', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
           sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves([contractResult1]);
           sinon.stub(debugService, 'callTracer').resolves(callTracerResult1);
 
@@ -1823,38 +1850,6 @@ describe('Debug API Test Suite', async function () {
           // empty actions - callTracer must receive undefined
           expect(callForHash2?.args[4]).to.be.undefined;
         });
-
-        it('should pass undefined actions to callTracer when getContractsResultsActions throws for a transaction', async function () {
-          // The catch block returns { txHash, actions: [] }, which the length > 0 guard strips from preFetchedData
-          const actionsForHash1 = [makeCreateAction({ index: 0, from: contractResult1.hash })];
-
-          sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves([contractResult1, contractResult2]);
-
-          const getActionsStub = sinon.stub(mirrorNodeInstance, 'getContractsResultsActions');
-          getActionsStub.withArgs(contractResult1.hash, sinon.match.any).resolves(actionsForHash1);
-          getActionsStub.withArgs(contractResult2.hash, sinon.match.any).rejects(new Error('mirror node unavailable'));
-
-          const callTracerSpy = sinon.stub(debugService, 'callTracer');
-          callTracerSpy
-            .withArgs(contractResult1.hash, sinon.match.any, sinon.match.any, sinon.match.any, sinon.match.any)
-            .resolves(callTracerResult1);
-          callTracerSpy
-            .withArgs(contractResult2.hash, sinon.match.any, sinon.match.any, sinon.match.any, sinon.match.any)
-            .resolves(callTracerResult2);
-
-          await debugService.traceBlockByNumber(
-            blockNumber,
-            { tracer: TracerType.CallTracer, tracerConfig: { onlyTopCall: false } },
-            requestDetails,
-          );
-
-          const callForHash1 = callTracerSpy.getCalls().find((c) => c.args[0] === contractResult1.hash);
-          const callForHash2 = callTracerSpy.getCalls().find((c) => c.args[0] === contractResult2.hash);
-
-          expect(callForHash1?.args[4]).to.deep.equal(actionsForHash1);
-          // failed fetch - callTracer must receive undefined
-          expect(callForHash2?.args[4]).to.be.undefined;
-        });
       });
 
       describe('with PrestateTracer', async function () {
@@ -1867,6 +1862,7 @@ describe('Debug API Test Suite', async function () {
         });
 
         it('should trace block with PrestateTracer and return empty prestate for WRONG_NONCE results', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
           sinon
             .stub(mirrorNodeInstance, 'getContractResultWithRetry')
             .resolves([contractResult1, contractResult2, contractResultWrongNonce]);
@@ -2053,7 +2049,28 @@ describe('Debug API Test Suite', async function () {
           ).to.be.rejected;
         });
 
+        it('should fail the block trace and cache nothing when the actions of one transaction cannot be fetched', async function () {
+          const actionsError = new Error('Failed to fetch the actions');
+
+          sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves([contractResult1, contractResult2]);
+          sinon
+            .stub(mirrorNodeInstance, 'getContractsResultsActions')
+            .withArgs(contractResult1.hash, sinon.match.any)
+            .resolves([])
+            .withArgs(contractResult2.hash, sinon.match.any)
+            .rejects(actionsError);
+          const prestateStub = sinon.stub(debugService, 'prestateFromContractState').resolves({});
+
+          await expect(
+            debugService.traceBlockByNumber(blockNumber, { tracer: TracerType.PrestateTracer }, requestDetails),
+          ).to.be.rejected;
+
+          expect(prestateStub.called).to.be.false;
+          expect((cacheService.set as sinon.SinonStub).called).to.be.false;
+        });
+
         it('should apply the prestateTracer options to every transaction', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
           const emptyAccount = {
             '0x00000000000000000000000000000000000004d2': { balance: '0x0', nonce: 0, code: '0x', storage: {} },
           };
@@ -2098,6 +2115,7 @@ describe('Debug API Test Suite', async function () {
         });
 
         it('should trace block with both EVM and synthetic transactions using CallTracer', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
           // Mock contract results (EVM + synthetic transactions)
           sinon
             .stub(mirrorNodeInstance, 'getContractResultWithRetry')
@@ -2146,6 +2164,7 @@ describe('Debug API Test Suite', async function () {
         });
 
         it('should trace block with both EVM and synthetic transactions using PrestateTracer', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
           // Mock contract results (EVM + synthetic transactions)
           sinon
             .stub(mirrorNodeInstance, 'getContractResultWithRetry')
@@ -2507,6 +2526,7 @@ describe('Debug API Test Suite', async function () {
         });
 
         it('should trace all transactions in a block using callTracer', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
           sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves([contractResult1, contractResult2]);
 
           const callTracerStub = sinon.stub(debugService, 'callTracer');
@@ -2525,6 +2545,7 @@ describe('Debug API Test Suite', async function () {
         });
 
         it('should NOT filter out WRONG_NONCE transactions', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
           sinon
             .stub(mirrorNodeInstance, 'getContractResultWithRetry')
             .resolves([contractResult1, contractResultWrongNonce]);
@@ -2558,6 +2579,7 @@ describe('Debug API Test Suite', async function () {
         });
 
         it('should use default CallTracer when no tracer is specified', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
           sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves([contractResult1]);
           sinon.stub(debugService, 'callTracer').resolves(callTracerResult1);
 
@@ -2582,6 +2604,7 @@ describe('Debug API Test Suite', async function () {
         });
 
         it('should trace all transactions in a block using prestateTracer', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
           sinon.stub(mirrorNodeInstance, 'getContractResultWithRetry').resolves([contractResult1, contractResult2]);
 
           const prestateTracerStub = sinon.stub(debugService, 'prestateFromContractState');
@@ -2610,6 +2633,7 @@ describe('Debug API Test Suite', async function () {
         });
 
         it('should trace block with both EVM and synthetic transactions using CallTracer', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
           sinon
             .stub(mirrorNodeInstance, 'getContractResultWithRetry')
             .resolves([contractResult1, syntheticContractResult, syntheticContractResult2]);
@@ -2654,6 +2678,7 @@ describe('Debug API Test Suite', async function () {
         });
 
         it('should trace block with both EVM and synthetic transactions using PrestateTracer', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
           sinon
             .stub(mirrorNodeInstance, 'getContractResultWithRetry')
             .resolves([contractResult1, syntheticContractResult]);
@@ -2677,6 +2702,7 @@ describe('Debug API Test Suite', async function () {
         });
 
         it('should NOT filter out WRONG_NONCE transactions and still trace synthetic transactions', async function () {
+          sinon.stub(mirrorNodeInstance, 'getContractsResultsActions').resolves([]);
           sinon
             .stub(mirrorNodeInstance, 'getContractResultWithRetry')
             .resolves([contractResult1, contractResultWrongNonce, syntheticContractResult]);

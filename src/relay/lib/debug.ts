@@ -1193,16 +1193,10 @@ export class DebugImpl implements Debug {
       if (cr && (DebugImpl.isSyntheticContractResult(cr) || Utils.isRejectedDueToHederaSpecificValidation(cr))) {
         return { txHash, actions: [] };
       }
-      try {
-        const actions = await this.mirrorNodeClient.getContractsResultsActions(txHash, requestDetails);
-        return { txHash, actions };
-      } catch (error) {
-        if (isRequestAbortedError(error)) throw error;
 
-        // If actions fetch fails, return empty array (synthetic transactions may not have actions)
-        this.logger.warn(`Failed to fetch actions for transaction ${txHash}: ${error}`);
-        return { txHash, actions: [] };
-      }
+      const actions = await this.mirrorNodeClient.getContractsResultsActions(txHash, requestDetails);
+
+      return { txHash, actions };
     });
 
     const actionsResults = await Promise.all(actionsPromises);
