@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { Transaction } from 'ethers/transaction';
+import { type Transaction } from 'ethers/transaction';
 
 import { ConfigService } from '../../config-service/services';
 import { prepend0x } from '../formatters';
@@ -10,6 +10,7 @@ import { predefined } from './errors/JsonRpcError';
 import { CommonService, type TransactionPoolService } from './services';
 import { type RequestDetails } from './types';
 import { type IAccountBalance, type IAccountInfo } from './types/mirrorNode';
+import { decodeRawTransaction } from './utils/rawTransaction';
 import { validateAuthorizationList } from './validators/authorizationList';
 
 /**
@@ -34,15 +35,48 @@ export class Precheck {
 
   /**
    * Parses the transaction if needed.
+   *
+   * A raw transaction is decoded with {@link decodeRawTransaction}: its `serialized` and `hash` are the
+   * caller's raw bytes and their keccak256, and `from` is computed once, so reading them never re-runs
+   * ethers' O(n²) RLP encoder. Run {@link validateRawTransactionStateless} on the raw bytes first.
+   *
    * @param transaction - The transaction to parse.
    * @returns {Transaction} The parsed transaction.
    */
   public static parseRawTransaction(transaction: string | Transaction): Transaction {
     try {
-      return typeof transaction === 'string' ? Transaction.from(transaction) : transaction;
+      return typeof transaction === 'string' ? decodeRawTransaction(transaction) : transaction;
     } catch (e) {
       throw predefined.INVALID_ARGUMENTS((e as Error).message.toString());
     }
+  }
+
+  /**
+   * Returns the transaction type a raw transaction declares in its first byte, without decoding it:
+   * an EIP-2718 type byte, or 0 for a legacy transaction (an RLP list, whose first byte is >= 0xc0).
+   * Uses the same rule as ethers' `Transaction.from`.
+   *
+   * @param transaction - The raw transaction bytes.
+   * @returns The declared type, or `null` for empty input.
+   */
+  public static rawTransactionType(transaction: Uint8Array): number | null {
+    if (transaction.length === 0) {
+      return null;
+    }
+    return transaction[0] >= 0x7f ? 0 : transaction[0];
+  }
+
+  /**
+   * Prechecks that only need the raw transaction bytes. Run them before decoding: decoding and
+   * re-encoding cost grows with the number of list items in the input, so a transaction that is too
+   * large, or of a type that is always rejected, must not pay for it.
+   *
+   * @param transaction - The raw transaction bytes, as received.
+   * @throws {JsonRpcError} If the transaction is too large or of an unsupported type.
+   */
+  validateRawTransactionStateless(transaction: Uint8Array): void {
+    this.transactionSize(transaction);
+    this.transactionType({ type: Precheck.rawTransactionType(transaction) });
   }
 
   /**
@@ -70,7 +104,6 @@ export class Precheck {
   validateBasicPropertiesStateless(parsedTx: Transaction): void {
     this.callDataSize(parsedTx);
     this.initcodeSize(parsedTx);
-    this.transactionSize(parsedTx);
     this.transactionType(parsedTx);
     this.gasLimit(parsedTx);
     this.chainId(parsedTx);
@@ -323,14 +356,16 @@ export class Precheck {
 
   /**
    * Validates that the transaction size is within the allowed limit.
-   * The serialized transaction length is converted from hex string length to byte count
-   * by subtracting the '0x' prefix (2 characters) and dividing by 2 (since each byte is represented by 2 hex characters).
    *
-   * @param tx - The transaction to validate.
+   * Measures the raw bytes the caller sent. It must not measure `tx.serialized` of a decoded transaction:
+   * that re-encodes the whole transaction, at a cost quadratic in its number of list items, before the
+   * size can be checked.
+   *
+   * @param transaction - The raw transaction bytes to validate.
    * @throws {JsonRpcError} If the transaction size exceeds the configured limit.
    */
-  transactionSize(tx: Transaction): void {
-    const totalRawTransactionSizeInBytes = tx.serialized.replace('0x', '').length / 2;
+  transactionSize(transaction: Uint8Array): void {
+    const totalRawTransactionSizeInBytes = transaction.length;
     const transactionSizeLimit = constants.SEND_RAW_TRANSACTION_SIZE_LIMIT;
     if (totalRawTransactionSizeInBytes > transactionSizeLimit) {
       throw predefined.TRANSACTION_SIZE_LIMIT_EXCEEDED(totalRawTransactionSizeInBytes, transactionSizeLimit);
@@ -374,10 +409,10 @@ export class Precheck {
    * Validates the transaction type and throws an error if the transaction is unsupported.
    * Specifically, blob transactions (type 3) are not supported as per HIP 866, and
    * EIP-7702 transactions (type 4) are gated behind the `TX_TYPE_4_ENABLED` feature flag.
-   * @param tx The transaction object to validate.
+   * @param tx The transaction object to validate (only its type is read).
    * @throws {Error} Throws a predefined error if the transaction type is unsupported.
    */
-  transactionType(tx: Transaction): void {
+  transactionType(tx: Pick<Transaction, 'type'>): void {
     // Blob transactions are not supported as per HIP 866
     if (tx.type === 3) {
       throw predefined.UNSUPPORTED_TRANSACTION_TYPE_3;
