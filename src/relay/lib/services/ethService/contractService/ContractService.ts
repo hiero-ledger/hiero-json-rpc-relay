@@ -211,6 +211,7 @@ export class ContractService implements IContractService {
    * @param {string | null} blockNumber - Block number, tag or hash
    * @param {RequestDetails} requestDetails - The request details for logging and tracking
    * @returns {Promise<string>} The code at the given address
+   * @throws {JsonRpcError} `RESOURCE_NOT_FOUND` when the requested block does not exist
    */
   public async getCode(address: string, blockNumber: string | null, requestDetails: RequestDetails): Promise<string> {
     if (!this.common.isBlockParamValid(blockNumber)) {
@@ -220,7 +221,7 @@ export class ContractService implements IContractService {
     }
 
     if (
-      isBlockHash(blockNumber) &&
+      !this.common.blockTagIsLatestOrPending(blockNumber) &&
       !(await this.common.getHistoricalBlockResponse(requestDetails, blockNumber, true))
     ) {
       throw predefined.RESOURCE_NOT_FOUND(`block '${blockNumber}'.`).asClientError();

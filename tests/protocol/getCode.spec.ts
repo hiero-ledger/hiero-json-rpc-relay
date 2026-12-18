@@ -111,6 +111,16 @@ describe('@release @protocol-acceptance @protocol-acceptance-contract-service et
         expect(res).to.equal(constants.EMPTY_HEX);
       });
 
+      it('should return an error when "eth_getCode" is called with a block number beyond the latest block', async () => {
+        const latestBlock = (await mirrorNode.get(`/blocks?limit=1&order=desc`)).blocks[0];
+        const futureBlock = numberTo0x(latestBlock.number + 100);
+        const response = await client.callRaw(METHOD_NAME, [basicContractAddress, futureBlock]);
+
+        expect(response.error).to.exist;
+        expect(response.error!.code).to.eq(-32001);
+        expect(response.error!.message).to.include(`Requested resource not found. block '${futureBlock}'.`);
+      });
+
       it('@release should execute "eth_getCode" for contract evm_address', async () => {
         const res = (await client.call(METHOD_NAME, [basicContractAddress, 'latest'])) as string;
         expect(res).to.eq(basicContractJson.deployedBytecode);
