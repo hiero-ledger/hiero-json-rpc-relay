@@ -1400,20 +1400,6 @@ export class MirrorNodeClient {
     );
   }
 
-  public async getAccountLatestEthereumTransactionsByTimestamp(
-    idOrAliasOrEvmAddress: string,
-    timestampTo: string,
-    requestDetails: RequestDetails,
-    numberOfTransactions: number = 1,
-  ): Promise<IAccountInfo | null> {
-    return this.getAccount(idOrAliasOrEvmAddress, requestDetails, {
-      transactiontype: MirrorNodeClient.ETHEREUM_TRANSACTION_TYPE,
-      timestamp: `lte:${timestampTo}`,
-      transactions: true,
-      ...this.getLimitOrderQueryParam(numberOfTransactions, constants.ORDER.DESC),
-    });
-  }
-
   /**
    * Fetches all account transactions newer than `lowerBoundTimestamp` by paginating
    * the Mirror Node accounts endpoint. Used to reconstruct historical balances for
