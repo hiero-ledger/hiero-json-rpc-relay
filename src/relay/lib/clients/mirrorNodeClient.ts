@@ -434,6 +434,7 @@ export class MirrorNodeClient {
     const mirrorNodeMaxRedirects = ConfigService.get('MIRROR_NODE_MAX_REDIRECTS');
     const mirrorNodeHttpKeepAlive = ConfigService.get('MIRROR_NODE_HTTP_KEEP_ALIVE');
     const mirrorNodeHttpKeepAliveMsecs = ConfigService.get('MIRROR_NODE_HTTP_KEEP_ALIVE_MSECS');
+    const mirrorNodeHttpMaxFreeSockets = ConfigService.get('MIRROR_NODE_HTTP_MAX_FREE_SOCKETS');
     const mirrorNodeHttpMaxSockets = ConfigService.get('MIRROR_NODE_HTTP_MAX_SOCKETS');
     const mirrorNodeHttpMaxTotalSockets = ConfigService.get('MIRROR_NODE_HTTP_MAX_TOTAL_SOCKETS');
     const mirrorNodeHttpSocketTimeout = ConfigService.get('MIRROR_NODE_HTTP_SOCKET_TIMEOUT');
@@ -445,6 +446,7 @@ export class MirrorNodeClient {
     const httpAgent = new http.Agent({
       keepAlive: mirrorNodeHttpKeepAlive,
       keepAliveMsecs: mirrorNodeHttpKeepAliveMsecs,
+      maxFreeSockets: mirrorNodeHttpMaxFreeSockets,
       maxSockets: mirrorNodeHttpMaxSockets,
       maxTotalSockets: mirrorNodeHttpMaxTotalSockets,
       timeout: mirrorNodeHttpSocketTimeout,
@@ -454,6 +456,7 @@ export class MirrorNodeClient {
       // @ts-ignore
       keepAlive: mirrorNodeHttpKeepAlive,
       keepAliveMsecs: mirrorNodeHttpKeepAliveMsecs,
+      maxFreeSockets: mirrorNodeHttpMaxFreeSockets,
       maxSockets: mirrorNodeHttpMaxSockets,
       maxTotalSockets: mirrorNodeHttpMaxTotalSockets,
       timeout: mirrorNodeHttpSocketTimeout,
