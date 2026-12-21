@@ -4,6 +4,7 @@ import { type Logger } from 'pino';
 
 import { ConfigService } from '../../../../../config-service/services';
 import { numberTo0x, parseNumericEnvVar } from '../../../../formatters';
+import { Utils } from '../../../../utils';
 import { type MirrorNodeClient } from '../../../clients';
 import type { ICacheClient } from '../../../clients/cache/ICacheClient';
 import constants from '../../../constants';
@@ -499,65 +500,37 @@ export class AccountService implements IAccountService {
   }
 
   /**
-   * Returns the number of transactions sent from an address by searching for the ethereum transaction involving the address
-   * Remove when https://github.com/hashgraph/hedera-mirror-node/issues/5862 is implemented
+   * Returns the nonce an address had at a block, from the newest Ethereum transaction it sent up to that block.
    *
-   * @param {string} address The account address
-   * @param {string | number} blockNumOrHash The block number or hash
-   * @param {RequestDetails} requestDetails The request details for logging and tracking
-   * @returns {Promise<string>} The number of transactions sent from the address
+   * Hedera-native contract calls (null nonce) and transactions rejected before execution (e.g. `WRONG_NONCE`)
+   * do not move the nonce, so they are skipped. Contracts are not covered: their nonce comes from deployments.
+   *
+   * @param address - The account address
+   * @param blockNumOrHash - The block number or hash
+   * @param requestDetails - The request details for logging and tracking
+   * @returns The nonce as hex, or `0x0` when the address sent no counted transaction up to the block
    */
   private async getAccountNonceFromContractResult(
     address: string,
     blockNumOrHash: string | number,
     requestDetails: RequestDetails,
   ): Promise<string> {
-    // get block timestamp for blockNum
-    const block = await this.mirrorNodeClient.getBlock(blockNumOrHash, requestDetails); // consider caching error responses
+    const block = await this.mirrorNodeClient.getBlock(blockNumOrHash, requestDetails);
     if (block == null) {
       throw predefined.UNKNOWN_BLOCK();
     }
 
-    // get the latest 2 ethereum transactions for the account
-    const ethereumTransactions = await this.mirrorNodeClient.getAccountLatestEthereumTransactionsByTimestamp(
+    const latestSent = await this.mirrorNodeClient.getLatestContractResultBySender(
       address,
       block.timestamp.to,
+      (result) => result.nonce != null && !Utils.isRejectedDueToHederaSpecificValidation(result),
       requestDetails,
-      2,
     );
-    if (ethereumTransactions == null || ethereumTransactions.transactions!.length === 0) {
+    if (latestSent == null) {
       return constants.ZERO_HEX;
     }
 
-    // if only 1 transaction is returned when asking for 2, then the account has only sent 1 transaction
-    // minor optimization to save a call to getContractResult as many accounts serve a single use
-    if (ethereumTransactions.transactions!.length === 1) {
-      return constants.ONE_HEX;
-    }
-
-    // get the transaction result for the latest transaction
-    const transactionResult = await this.mirrorNodeClient.getContractResult(
-      ethereumTransactions.transactions![0].transaction_id,
-      requestDetails,
-    );
-    if (transactionResult == null) {
-      throw predefined.RESOURCE_NOT_FOUND(
-        `Failed to retrieve contract results for transaction ${ethereumTransactions.transactions![0].transaction_id}`,
-      );
-    }
-
-    const accountResult = await this.mirrorNodeClient.getAccount(transactionResult.from, requestDetails);
-
-    if (accountResult!.evm_address !== address.toLowerCase()) {
-      this.logger.warn(
-        `eth_transactionCount for a historical block was requested where address: %s was not sender: %s, returning latest value as best effort.`,
-        address,
-        transactionResult.address,
-      );
-      return await this.getAccountLatestEthereumNonce(address, requestDetails);
-    }
-
-    return numberTo0x((transactionResult.nonce ?? 0) + 1); // nonce is 0 indexed
+    return numberTo0x(latestSent.nonce + 1);
   }
 
   /**

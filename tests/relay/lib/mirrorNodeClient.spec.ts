@@ -26,6 +26,7 @@ import {
   type IMirrorNodeLinks,
   type MirrorNodeBlock,
   type MirrorNodeContractLog,
+  type MirrorNodeContractResult,
   type MirrorNodeContractResultDetails,
   type MirrorNodeTransactionRecord,
   RequestDetails,
@@ -2959,132 +2960,98 @@ describe('MirrorNodeClient', async function () {
     });
   });
 
-  describe('getAccountLatestEthereumTransactionsByTimestamp', async () => {
-    const evmAddress = '0x305a8e76ac38fc088132fb780b2171950ff023f7';
-    const timestamp = '1686019921.957394003';
-    const transactionPath = (addresss: string, num: number): string =>
-      `accounts/${addresss}?transactiontype=ETHEREUMTRANSACTION&timestamp=lte:${timestamp}&limit=${num}&order=desc`;
-    const defaultTransaction = {
-      transactions: [
-        {
-          bytes: null,
-          charged_tx_fee: 56800000,
-          consensus_timestamp: '1681130077.127938923',
-          entity_id: null,
-          max_fee: '1080000000',
-          memo_base64: '',
-          name: 'ETHEREUMTRANSACTION',
-          node: '0.0.3',
-          nonce: 0,
-          parent_consensus_timestamp: null,
-          result: 'CONTRACT_REVERT_EXECUTED',
-          scheduled: false,
-          staking_reward_transfers: [],
-          transaction_hash: 'uUHtwzFBlpHzp20OCJtjk4m6yFi93TZem7pKYrjgaF0v383um84g/Jo+uP2IrRd7',
-          transaction_id: '0.0.2-1681130064-409933500',
-          transfers: [],
-          valid_duration_seconds: '120',
-          valid_start_timestamp: '1681130064.409933500',
-        },
-        {
-          bytes: null,
-          charged_tx_fee: 0,
-          consensus_timestamp: '1681130077.127938924',
-          entity_id: null,
-          max_fee: '0',
-          memo_base64: '',
-          name: 'TOKENCREATION',
-          node: null,
-          nonce: 1,
-          parent_consensus_timestamp: '1681130077.127938923',
-          result: 'INVALID_FULL_PREFIX_SIGNATURE_FOR_PRECOMPILE',
-          scheduled: false,
-          staking_reward_transfers: [],
-          transaction_hash: 'EkQUvik9b4QUvymTNX90ybTz1SNobpQ5huQmMCKkP3fjOxirLT0nRel+w4bweXyX',
-          transaction_id: '0.0.2-1681130064-409933500',
-          transfers: [],
-          valid_duration_seconds: null,
-          valid_start_timestamp: '1681130064.409933500',
-        },
-      ],
-    };
+  describe('getLatestContractResultBySender', () => {
+    const from = '0x8ef4fe73b67613696f575bba071d804a7f5bd941';
+    const timestampTo = '1797254460.294880483';
+    const limit = ConfigService.get('MIRROR_NODE_LIMIT_PARAM');
+    const firstPage = `contracts/results?from=${from}&timestamp=lte:${timestampTo}&limit=${limit}&order=desc&hbar=false`;
+    const nextPage = (cursor: string): string =>
+      `contracts/results?from=${from}&limit=${limit}&order=desc&hbar=false&timestamp=lt:${cursor}`;
+    const nextLink = (cursor: string): string => `/api/v1/${nextPage(cursor)}`;
+    const result = (nonce: number, status = 'SUCCESS'): Partial<MirrorNodeContractResult> => ({
+      nonce,
+      result: status,
+      timestamp: `17972544${nonce}.000000000`,
+    });
+    const isSuccess = (row: MirrorNodeContractResult): boolean => row.result === 'SUCCESS';
 
-    it('should fail to fetch transaction by non existing account', async () => {
-      mock.onGet(transactionPath(evmAddress, 1)).reply(404, JSON.stringify(mockData.notFound));
-      const transactions = await mirrorNodeInstance.getAccountLatestEthereumTransactionsByTimestamp(
-        evmAddress,
-        timestamp,
-        requestDetails,
-      );
-      expect(transactions).to.be.null;
+    beforeEach(() => {
+      mock.resetHistory();
     });
 
-    it('should be able to fetch empty ethereum transactions for an account', async () => {
-      mock.onGet(transactionPath(evmAddress, 1)).reply(200, JSON.stringify({ transactions: [] }));
-      const transactions = await mirrorNodeInstance.getAccountLatestEthereumTransactionsByTimestamp(
-        evmAddress,
-        timestamp,
-        requestDetails,
-      );
-      expect(transactions).to.exist;
-      expect(transactions!.transactions!.length).to.equal(0);
-    });
-
-    it('should be able to fetch single ethereum transactions for an account', async () => {
+    it('returns the first accepted result with a single request', async () => {
       mock
-        .onGet(transactionPath(evmAddress, 1))
-        .reply(200, JSON.stringify({ transactions: [defaultTransaction.transactions[0]] }));
-      const transactions = await mirrorNodeInstance.getAccountLatestEthereumTransactionsByTimestamp(
-        evmAddress,
-        timestamp,
+        .onGet(firstPage)
+        .reply(200, JSON.stringify({ results: [result(7), result(6)], links: { next: nextLink('1') } }));
+
+      const latest = await mirrorNodeInstance.getLatestContractResultBySender(
+        from,
+        timestampTo,
+        isSuccess,
         requestDetails,
       );
-      expect(transactions).to.exist;
-      expect(transactions!.transactions!.length).to.equal(1);
+
+      expect(latest?.nonce).to.equal(7);
+      expect(mock.history.get).to.have.lengthOf(1);
     });
 
-    it('should be able to fetch ethereum transactions for an account', async () => {
-      mock.onGet(transactionPath(evmAddress, 2)).reply(200, JSON.stringify(defaultTransaction));
-      const transactions = await mirrorNodeInstance.getAccountLatestEthereumTransactionsByTimestamp(
-        evmAddress,
-        timestamp,
-        requestDetails,
-        2,
+    it('skips rejected results and follows the next page until one is accepted', async () => {
+      mock.onGet(firstPage).reply(
+        200,
+        JSON.stringify({
+          results: [result(9, 'WRONG_NONCE'), result(8, 'WRONG_NONCE')],
+          links: { next: nextLink('1') },
+        }),
       );
-      expect(transactions).to.exist;
-      expect(transactions!.transactions!.length).to.equal(2);
+      mock.onGet(nextPage('1')).reply(200, JSON.stringify({ results: [result(7)], links: { next: nextLink('2') } }));
+
+      const latest = await mirrorNodeInstance.getLatestContractResultBySender(
+        from,
+        timestampTo,
+        isSuccess,
+        requestDetails,
+      );
+
+      expect(latest?.nonce).to.equal(7);
+      expect(mock.history.get).to.have.lengthOf(2);
     });
 
-    it('should throw Error with unexpected exception if mirror node returns unexpected error', async () => {
-      const address = '0x00000000000000000000000000000000000007b8';
-      mock.onGet(transactionPath(address, 1)).reply(500, JSON.stringify({ error: 'unexpected error' }));
-      let errorRaised = false;
-      try {
-        await mirrorNodeInstance.getAccountLatestEthereumTransactionsByTimestamp(address, timestamp, requestDetails);
-      } catch (error) {
-        const thrown = error as Error;
-        errorRaised = true;
-        expect(thrown.message).to.equal(`Request failed with status code 500`);
-      }
-      expect(errorRaised).to.be.true;
+    it('returns null when the sender has no results', async () => {
+      mock.onGet(firstPage).reply(200, JSON.stringify({ results: [], links: { next: null } }));
+
+      const latest = await mirrorNodeInstance.getLatestContractResultBySender(
+        from,
+        timestampTo,
+        isSuccess,
+        requestDetails,
+      );
+
+      expect(latest).to.be.null;
     });
 
-    it('should throw invalid address error if mirror node returns 400 error status', async () => {
-      const invalidAddress = '0x123';
-      mock.onGet(transactionPath(invalidAddress, 1)).reply(400, JSON.stringify(null));
-      let errorRaised = false;
-      try {
-        await mirrorNodeInstance.getAccountLatestEthereumTransactionsByTimestamp(
-          invalidAddress,
-          timestamp,
-          requestDetails,
-        );
-      } catch (error) {
-        const thrown = error as Error;
-        errorRaised = true;
-        expect(thrown.message).to.equal(`Request failed with status code 400`);
-      }
-      expect(errorRaised).to.be.true;
+    it('returns null when no result is accepted and there are no more pages', async () => {
+      mock.onGet(firstPage).reply(200, JSON.stringify({ results: [result(1, 'WRONG_NONCE')], links: { next: null } }));
+
+      const latest = await mirrorNodeInstance.getLatestContractResultBySender(
+        from,
+        timestampTo,
+        isSuccess,
+        requestDetails,
+      );
+
+      expect(latest).to.be.null;
+    });
+
+    it('throws PAGINATION_MAX when the page cap holds no accepted result', async () => {
+      const pageMax = MirrorNodeClient.mirrorNodeContractResultsPageMax;
+      mock
+        .onGet(/^contracts\/results\?from=/)
+        .reply(200, JSON.stringify({ results: [result(1, 'WRONG_NONCE')], links: { next: nextLink('1') } }));
+
+      await expect(
+        mirrorNodeInstance.getLatestContractResultBySender(from, timestampTo, isSuccess, requestDetails),
+      ).to.eventually.be.rejected.and.have.property('code', predefined.PAGINATION_MAX(pageMax).code);
+      expect(mock.history.get).to.have.lengthOf(pageMax);
     });
   });
 
