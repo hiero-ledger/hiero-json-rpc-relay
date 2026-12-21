@@ -264,16 +264,85 @@ describe('@ethGetCode using MirrorNode', async function () {
       );
     });
 
-    it('should return empty hex when block does not exist', async () => {
-      const futureBlockNumber = '0x1000000';
-      restMock.onGet(`contracts/${HTS_TOKEN_ADDRESS}`).reply(404, null);
-      restMock.onGet(`accounts/${HTS_TOKEN_ADDRESS}?limit=100`).reply(404, null);
-      restMock.onGet(`tokens/0.0.${parseInt(HTS_TOKEN_ADDRESS, 16)}`).reply(200, JSON.stringify(DEFAULT_HTS_TOKEN));
-      restMock.onGet(`schedules/0.0.${parseInt(HTS_TOKEN_ADDRESS, 16)}`).reply(404, null);
-      restMock.onGet(`blocks/${parseInt(futureBlockNumber, 16)}`).reply(404, null);
+    describe('block that does not exist', () => {
+      const LATEST_BLOCK_NUMBER = 100;
 
-      const res = await ethImpl.getCode(HTS_TOKEN_ADDRESS, futureBlockNumber, requestDetails);
-      expect(res).to.equal(constants.EMPTY_HEX);
+      const expectNotFound = async (blockParam: string): Promise<void> => {
+        const expectedError = predefined.RESOURCE_NOT_FOUND(`block '${blockParam}'.`);
+
+        await expect(ethImpl.getCode(HTS_TOKEN_ADDRESS, blockParam, requestDetails))
+          .to.eventually.be.rejectedWith(JsonRpcError)
+          .and.include({ code: expectedError.code, message: expectedError.message });
+      };
+
+      const entityLookups = (): string[] =>
+        restMock.history.get
+          .map((request) => request.url ?? '')
+          .filter((url) => /^(contracts|accounts|tokens|schedules)\//.test(url));
+
+      beforeEach(() => {
+        restMock.onGet(`contracts/${HTS_TOKEN_ADDRESS}`).reply(404, null);
+        restMock.onGet(`accounts/${HTS_TOKEN_ADDRESS}?limit=100`).reply(404, null);
+        restMock.onGet(`tokens/0.0.${parseInt(HTS_TOKEN_ADDRESS, 16)}`).reply(200, JSON.stringify(DEFAULT_HTS_TOKEN));
+        restMock.onGet(`schedules/0.0.${parseInt(HTS_TOKEN_ADDRESS, 16)}`).reply(404, null);
+        restMock
+          .onGet(`blocks?limit=1&order=desc`)
+          .reply(200, JSON.stringify({ blocks: [{ number: LATEST_BLOCK_NUMBER, timestamp: { to: '1718000000' } }] }));
+      });
+
+      it('should return not found for a block number far beyond the latest block', async () => {
+        await expectNotFound('0x1000000');
+      });
+
+      it('should return not found for a block number just beyond the latest block', async () => {
+        const nextBlockNumber = `0x${(LATEST_BLOCK_NUMBER + 1).toString(16)}`;
+        restMock.onGet(`blocks/${LATEST_BLOCK_NUMBER + 1}`).reply(404, null);
+
+        await expectNotFound(nextBlockNumber);
+      });
+
+      it('should return not found for a block number the mirror node does not have', async () => {
+        restMock.onGet('blocks/50').reply(404, null);
+
+        await expectNotFound('0x32');
+      });
+
+      it('should return not found for the earliest block when the mirror node does not have it', async () => {
+        restMock.onGet('blocks/0').reply(404, null);
+
+        await expectNotFound('earliest');
+      });
+
+      it('should not look up the address for a block that does not exist', async () => {
+        restMock.resetHistory();
+
+        await expectNotFound('0x1000000');
+
+        expect(entityLookups()).to.be.empty;
+      });
+    });
+
+    describe('block hash', () => {
+      const BLOCK_HASH = `0x${'ab'.repeat(32)}`;
+      const createdSeconds = Math.floor(Number(DEFAULT_CONTRACT.created_timestamp));
+
+      it('should return empty bytecode for a block hash before the contract was created', async () => {
+        const blockEnd = `${createdSeconds - 1}.000000000`;
+        restMock.onGet(`blocks/${BLOCK_HASH}`).reply(200, JSON.stringify({ timestamp: { to: blockEnd } }));
+
+        const res = await ethImpl.getCode(CONTRACT_ADDRESS_1, BLOCK_HASH, requestDetails);
+
+        expect(res).to.equal(constants.EMPTY_HEX);
+      });
+
+      it('should return the bytecode for a block hash after the contract was created', async () => {
+        const blockEnd = `${createdSeconds + 1}.000000000`;
+        restMock.onGet(`blocks/${BLOCK_HASH}`).reply(200, JSON.stringify({ timestamp: { to: blockEnd } }));
+
+        const res = await ethImpl.getCode(CONTRACT_ADDRESS_1, BLOCK_HASH, requestDetails);
+
+        expect(res).to.equal(MIRROR_NODE_DEPLOYED_BYTECODE);
+      });
     });
 
     it('should return empty bytecode for contract when earliest block is queried', async () => {
