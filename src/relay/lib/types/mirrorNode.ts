@@ -484,11 +484,11 @@ export interface MirrorNodeContractResultReceipt extends MirrorNodeContractResul
 
 /**
  * A paginated page of contract results as returned by the Hedera Mirror Node
- * `/contracts/{contractIdOrAddress}/results` endpoint.
+ * `/contracts/results` and `/contracts/{contractIdOrAddress}/results` endpoints.
  */
-export interface MirrorNodeContractResultsPage {
+export interface MirrorNodeContractResultsPage<T extends MirrorNodeContractResultBase = MirrorNodeContractResultBase> {
   /** The contract results on this page. */
-  results: MirrorNodeContractResultBase[];
+  results: T[];
   /** Pagination links; `next` is the path to the next page, or null when there are no more pages. */
   links: { next: string | null };
 }

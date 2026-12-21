@@ -26,6 +26,7 @@ import {
   type IMirrorNodeLinks,
   type MirrorNodeBlock,
   type MirrorNodeContractLog,
+  type MirrorNodeContractResult,
   type MirrorNodeContractResultDetails,
   type MirrorNodeTransactionRecord,
   RequestDetails,
@@ -2956,6 +2957,101 @@ describe('MirrorNodeClient', async function () {
         accountIdA,
       );
       expect(transactionFee).to.eq(expectedTxFeeForAccountIdA);
+    });
+  });
+
+  describe('getLatestContractResultBySender', () => {
+    const from = '0x8ef4fe73b67613696f575bba071d804a7f5bd941';
+    const timestampTo = '1797254460.294880483';
+    const limit = ConfigService.get('MIRROR_NODE_LIMIT_PARAM');
+    const firstPage = `contracts/results?from=${from}&timestamp=lte:${timestampTo}&limit=${limit}&order=desc&hbar=false`;
+    const nextPage = (cursor: string): string =>
+      `contracts/results?from=${from}&limit=${limit}&order=desc&hbar=false&timestamp=lt:${cursor}`;
+    const nextLink = (cursor: string): string => `/api/v1/${nextPage(cursor)}`;
+    const result = (nonce: number, status = 'SUCCESS'): Partial<MirrorNodeContractResult> => ({
+      nonce,
+      result: status,
+      timestamp: `17972544${nonce}.000000000`,
+    });
+    const isSuccess = (row: MirrorNodeContractResult): boolean => row.result === 'SUCCESS';
+
+    beforeEach(() => {
+      mock.resetHistory();
+    });
+
+    it('returns the first accepted result with a single request', async () => {
+      mock
+        .onGet(firstPage)
+        .reply(200, JSON.stringify({ results: [result(7), result(6)], links: { next: nextLink('1') } }));
+
+      const latest = await mirrorNodeInstance.getLatestContractResultBySender(
+        from,
+        timestampTo,
+        isSuccess,
+        requestDetails,
+      );
+
+      expect(latest?.nonce).to.equal(7);
+      expect(mock.history.get).to.have.lengthOf(1);
+    });
+
+    it('skips rejected results and follows the next page until one is accepted', async () => {
+      mock.onGet(firstPage).reply(
+        200,
+        JSON.stringify({
+          results: [result(9, 'WRONG_NONCE'), result(8, 'WRONG_NONCE')],
+          links: { next: nextLink('1') },
+        }),
+      );
+      mock.onGet(nextPage('1')).reply(200, JSON.stringify({ results: [result(7)], links: { next: nextLink('2') } }));
+
+      const latest = await mirrorNodeInstance.getLatestContractResultBySender(
+        from,
+        timestampTo,
+        isSuccess,
+        requestDetails,
+      );
+
+      expect(latest?.nonce).to.equal(7);
+      expect(mock.history.get).to.have.lengthOf(2);
+    });
+
+    it('returns null when the sender has no results', async () => {
+      mock.onGet(firstPage).reply(200, JSON.stringify({ results: [], links: { next: null } }));
+
+      const latest = await mirrorNodeInstance.getLatestContractResultBySender(
+        from,
+        timestampTo,
+        isSuccess,
+        requestDetails,
+      );
+
+      expect(latest).to.be.null;
+    });
+
+    it('returns null when no result is accepted and there are no more pages', async () => {
+      mock.onGet(firstPage).reply(200, JSON.stringify({ results: [result(1, 'WRONG_NONCE')], links: { next: null } }));
+
+      const latest = await mirrorNodeInstance.getLatestContractResultBySender(
+        from,
+        timestampTo,
+        isSuccess,
+        requestDetails,
+      );
+
+      expect(latest).to.be.null;
+    });
+
+    it('throws PAGINATION_MAX when the page cap holds no accepted result', async () => {
+      const pageMax = MirrorNodeClient.mirrorNodeContractResultsPageMax;
+      mock
+        .onGet(/^contracts\/results\?from=/)
+        .reply(200, JSON.stringify({ results: [result(1, 'WRONG_NONCE')], links: { next: nextLink('1') } }));
+
+      await expect(
+        mirrorNodeInstance.getLatestContractResultBySender(from, timestampTo, isSuccess, requestDetails),
+      ).to.eventually.be.rejected.and.have.property('code', predefined.PAGINATION_MAX(pageMax).code);
+      expect(mock.history.get).to.have.lengthOf(pageMax);
     });
   });
 

@@ -1863,6 +1863,59 @@ export class MirrorNodeClient {
   }
 
   /**
+   * Returns the newest contract result sent by an address at or before a timestamp that `isAccepted` accepts.
+   *
+   * Reads one page at a time, newest first, and stops at the first accepted result, so a busy sender's
+   * history is not read in full. `sender` matches the EVM alias, the long-zero address and the `0.0.x` ID alike.
+   *
+   * @param sender - The sender, as an EVM address or account ID.
+   * @param timestampTo - The inclusive upper bound consensus timestamp, e.g. a block's `timestamp.to`.
+   * @param isAccepted - Decides which results count; rejected ones are skipped.
+   * @param requestDetails - Request metadata for logging and tracing.
+   * @returns The newest accepted result, or null when the sender has none up to `timestampTo`.
+   * @throws {JsonRpcError} `PAGINATION_MAX` when `MIRROR_NODE_CONTRACT_RESULTS_PG_MAX` pages hold no accepted result.
+   */
+  public async getLatestContractResultBySender(
+    sender: string,
+    timestampTo: string,
+    isAccepted: (result: MirrorNodeContractResult) => boolean,
+    requestDetails: RequestDetails,
+  ): Promise<MirrorNodeContractResult | null> {
+    const queryParamObject = {};
+    this.setContractResultsParams(queryParamObject, { from: sender, timestamp: `lte:${timestampTo}` });
+    this.setLimitOrderParams(
+      queryParamObject,
+      this.getLimitOrderQueryParam(ConfigService.get('MIRROR_NODE_LIMIT_PARAM'), constants.ORDER.DESC),
+    );
+
+    const pageMax = MirrorNodeClient.mirrorNodeContractResultsPageMax;
+    let url: string | undefined = MirrorNodeClient.withHbarDisabled(
+      `${MirrorNodeClient.GET_CONTRACT_RESULTS_ENDPOINT}${this.getQueryParams(queryParamObject)}`,
+    );
+
+    for (let page = 1; url; page++) {
+      if (page > pageMax) {
+        throw predefined.PAGINATION_MAX(pageMax);
+      }
+
+      const response: MirrorNodeContractResultsPage<MirrorNodeContractResult> | null = await this.get(
+        url,
+        MirrorNodeClient.GET_CONTRACT_RESULTS_ENDPOINT,
+        requestDetails,
+      );
+
+      const accepted = response?.results.find(isAccepted);
+      if (accepted) {
+        return accepted;
+      }
+
+      url = response?.links.next?.replace(constants.NEXT_LINK_PREFIX, '');
+    }
+
+    return null;
+  }
+
+  /**
    * Returns the single most-recent contract result within a block's timestamp range
    * using a direct non-paginated GET.
    *
