@@ -257,7 +257,7 @@ export class EthImpl implements Eth {
    * @rpcParamLayoutConfig decorated method parameter layout
    *
    * @param {IContractCallRequest} transaction - The transaction data for the contract call.
-   * @param {string | null} _blockParam - Optional block parameter to specify the block to estimate gas for.
+   * @param {string | null} blockParam - Block number or tag to estimate at; when omitted, the mirror node uses `latest`.
    * @param {RequestDetails} requestDetails - The details of the request for logging and tracking.
    * @returns {Promise<string>} A promise that resolves to the estimated gas in hexadecimal format.
    */
@@ -271,7 +271,7 @@ export class EthImpl implements Eth {
   @rpcParamLayoutConfig(RPC_LAYOUT.custom((params) => [params[0], params[1], params[2]]))
   async estimateGas(
     transaction: IContractCallRequest,
-    _blockParam: string | null,
+    blockParam: string | null,
     stateOverride: StateOverrideSet | undefined,
     requestDetails: RequestDetails,
   ): Promise<string> {
@@ -289,7 +289,7 @@ export class EthImpl implements Eth {
       });
     }
 
-    return await this.contractService.estimateGas(transaction, _blockParam, requestDetails, stateOverride);
+    return await this.contractService.estimateGas(transaction, blockParam, requestDetails, stateOverride);
   }
 
   /**
