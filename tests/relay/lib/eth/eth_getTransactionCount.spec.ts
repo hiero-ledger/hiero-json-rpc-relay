@@ -5,6 +5,7 @@ import { expect, use } from 'chai';
 import chaiAsPromised from 'chai-as-promised';
 import sinon, { stub } from 'sinon';
 
+import { ConfigService } from '../../../../src/config-service/services';
 import { predefined } from '../../../../src/relay';
 import { numberTo0x } from '../../../../src/relay/formatters';
 import { SDKClient } from '../../../../src/relay/lib/clients';
@@ -16,12 +17,7 @@ import type HAPIService from '../../../../src/relay/lib/services/hapiService/hap
 import { RequestDetails } from '../../../../src/relay/lib/types';
 import { type TransactionPoolService } from '../../../../src/relay/lib/types/transactionPool';
 import RelayAssertions from '../../assertions';
-import {
-  defaultDetailedContractResults,
-  defaultEthereumTransactions,
-  mockData,
-  overrideEnvsInMochaDescribe,
-} from '../../helpers';
+import { defaultDetailedContractResults, mockData, overrideEnvsInMochaDescribe } from '../../helpers';
 import { DEFAULT_NETWORK_FEES, NO_TRANSACTIONS } from './eth-config';
 import { asSdkClientProvider, generateEthTestEnv } from './eth-helpers';
 
@@ -49,19 +45,20 @@ describe('@ethGetTransactionCount eth_getTransactionCount spec', async function 
   const requestDetails = new RequestDetails({ requestId: 'eth_getTransactionCountTest', ipAddress: '0.0.0.0' });
   const blockNumber = mockData.blocks.blocks[2].number;
   const blockNumberHex = numberTo0x(blockNumber);
-  const transactionId = '0.0.1078@1686183420.196506746';
   const MOCK_ACCOUNT_ADDR = mockData.account.evm_address;
 
   const accountPath = `accounts/${MOCK_ACCOUNT_ADDR}${NO_TRANSACTIONS}`;
-  const accountTimestampFilteredPath = `accounts/${MOCK_ACCOUNT_ADDR}?transactiontype=ETHEREUMTRANSACTION&timestamp=lte:${mockData.blocks.blocks[2].timestamp.to}&limit=2&order=desc`;
   const contractPath = `contracts/${MOCK_ACCOUNT_ADDR}`;
-  const contractResultsPath = `contracts/results/${transactionId}?hbar=false`;
   const earliestBlockPath = `blocks?limit=1&order=asc`;
   const blockPath = `blocks/${blockNumber}`;
   const latestBlockPath = `blocks?limit=1&order=desc`;
 
-  function transactionPath(address: string, num: number): string {
-    return `accounts/${address}?transactiontype=ETHEREUMTRANSACTION&timestamp=lte:${mockData.blocks.blocks[2].timestamp.to}&limit=${num}&order=desc`;
+  function sentResultsPath(address: string): string {
+    return `contracts/results?from=${address}&timestamp=lte:${mockData.blocks.blocks[2].timestamp.to}&limit=${ConfigService.get('MIRROR_NODE_LIMIT_PARAM')}&order=desc&hbar=false`;
+  }
+
+  function sentResults(...results: object[]): string {
+    return JSON.stringify({ results, links: { next: null } });
   }
 
   overrideEnvsInMochaDescribe({ ETH_GET_TRANSACTION_COUNT_MAX_BLOCK_RANGE: 1 });
@@ -81,9 +78,7 @@ describe('@ethGetTransactionCount eth_getTransactionCount spec', async function 
         ],
       }),
     );
-    restMock
-      .onGet(transactionPath(mockData.account.evm_address, 2))
-      .reply(200, JSON.stringify({ transactions: [{ transaction_id: transactionId }, {}] }));
+    restMock.onGet(sentResultsPath(MOCK_ACCOUNT_ADDR)).reply(200, sentResults(defaultDetailedContractResults));
   });
 
   this.afterEach(async () => {
@@ -204,23 +199,10 @@ describe('@ethGetTransactionCount eth_getTransactionCount spec', async function 
     );
   });
 
-  it('should return nonce for request on historical numerical block', async () => {
-    restMock
-      .onGet(accountPath)
-      .reply(200, JSON.stringify({ ...mockData.account, transactions: [defaultEthereumTransactions[0]] }));
-    restMock
-      .onGet(accountTimestampFilteredPath)
-      .reply(200, JSON.stringify({ ...mockData.account, transactions: defaultEthereumTransactions }));
-    restMock.onGet(`${contractResultsPath}`).reply(200, JSON.stringify(defaultDetailedContractResults));
-
-    const accountPathContractResultsAddress = `accounts/${defaultDetailedContractResults.from}${NO_TRANSACTIONS}`;
-    restMock
-      .onGet(accountPathContractResultsAddress)
-      .reply(200, JSON.stringify({ ...mockData.account, transactions: [defaultEthereumTransactions[0]] }));
-
+  it('should return the nonce after the newest transaction the address sent for a historical numerical block', async () => {
     const nonce = await ethImpl.getTransactionCount(MOCK_ACCOUNT_ADDR, blockNumberHex, requestDetails);
-    expect(nonce).to.exist;
-    expect(nonce).to.equal(`0x${defaultDetailedContractResults.nonce + 1}`);
+
+    expect(nonce).to.equal(numberTo0x(defaultDetailedContractResults.nonce + 1));
   });
 
   it('should throw error for account historical numerical block tag with missing block', async () => {
@@ -259,64 +241,55 @@ describe('@ethGetTransactionCount eth_getTransactionCount spec', async function 
     expect(nonce).to.equal(numberTo0x(mockData.account.ethereum_nonce));
   });
 
-  it('should return 0x0 nonce for historical numerical block with no ethereum transactions found', async () => {
-    restMock.onGet(transactionPath(MOCK_ACCOUNT_ADDR, 2)).reply(200, JSON.stringify({ transactions: [] }));
+  it('should return 0x0 for a historical numerical block when the address sent no transactions', async () => {
+    restMock.onGet(sentResultsPath(MOCK_ACCOUNT_ADDR)).reply(200, sentResults());
 
     const nonce = await ethImpl.getTransactionCount(MOCK_ACCOUNT_ADDR, blockNumberHex, requestDetails);
-    expect(nonce).to.exist;
+
     expect(nonce).to.equal(constants.ZERO_HEX);
   });
 
-  it('should return 0x1 nonce for historical numerical block with a single ethereum transactions found', async () => {
-    restMock.onGet(transactionPath(MOCK_ACCOUNT_ADDR, 2)).reply(200, JSON.stringify({ transactions: [{}] }));
+  it('should return the same nonce for the long-zero address as for the EVM alias', async () => {
+    const longZeroAddress = '0x0000000000000000000000000000000000000409';
+    restMock.onGet(sentResultsPath(longZeroAddress)).reply(200, sentResults(defaultDetailedContractResults));
+
+    const aliasNonce = await ethImpl.getTransactionCount(MOCK_ACCOUNT_ADDR, blockNumberHex, requestDetails);
+    const longZeroNonce = await ethImpl.getTransactionCount(longZeroAddress, blockNumberHex, requestDetails);
+
+    expect(longZeroNonce).to.equal(aliasNonce);
+    expect(longZeroNonce).to.equal(numberTo0x(defaultDetailedContractResults.nonce + 1));
+  });
+
+  it('should skip a newest transaction with a null nonce', async () => {
+    restMock
+      .onGet(sentResultsPath(MOCK_ACCOUNT_ADDR))
+      .reply(
+        200,
+        sentResults(
+          { ...defaultDetailedContractResults, nonce: null },
+          { ...defaultDetailedContractResults, nonce: 4 },
+        ),
+      );
 
     const nonce = await ethImpl.getTransactionCount(MOCK_ACCOUNT_ADDR, blockNumberHex, requestDetails);
-    expect(nonce).to.exist;
-    expect(nonce).to.equal(constants.ONE_HEX);
+
+    expect(nonce).to.equal(numberTo0x(5));
   });
 
-  it('should throw for historical numerical block with a missing contracts results', async () => {
+  it('should skip a newest transaction rejected before execution', async () => {
     restMock
-      .onGet(transactionPath(MOCK_ACCOUNT_ADDR, 2))
-      .reply(200, JSON.stringify({ transactions: [{ transaction_id: transactionId }, {}] }));
-    restMock.onGet(contractResultsPath).reply(404, JSON.stringify(mockData.notFound));
+      .onGet(sentResultsPath(MOCK_ACCOUNT_ADDR))
+      .reply(
+        200,
+        sentResults(
+          { ...defaultDetailedContractResults, nonce: 9, result: 'WRONG_NONCE' },
+          { ...defaultDetailedContractResults, nonce: 4 },
+        ),
+      );
 
-    const args = [MOCK_ACCOUNT_ADDR, blockNumberHex, requestDetails];
-    const errMessage = `Failed to retrieve contract results for transaction ${transactionId}`;
+    const nonce = await ethImpl.getTransactionCount(MOCK_ACCOUNT_ADDR, blockNumberHex, requestDetails);
 
-    await RelayAssertions.assertRejection(
-      predefined.RESOURCE_NOT_FOUND(errMessage),
-      ethImpl.getTransactionCount,
-      true,
-      ethImpl,
-      args,
-    );
-  });
-
-  it('should return valid nonce for historical numerical block when contract result sender is not address', async () => {
-    restMock.onGet(contractResultsPath).reply(200, JSON.stringify({ from: mockData.contract.evm_address, nonce: 2 }));
-
-    const accountPathContractResultsAddress = `accounts/${mockData.contract.evm_address}${NO_TRANSACTIONS}`;
-    restMock
-      .onGet(accountPathContractResultsAddress)
-      .reply(200, JSON.stringify({ ...mockData.account, transactions: [defaultEthereumTransactions[0]] }));
-
-    const nonce = await ethImpl.getTransactionCount(mockData.account.evm_address, blockNumberHex, requestDetails);
-    expect(nonce).to.exist;
-    expect(nonce).to.equal(numberTo0x(3));
-  });
-
-  it('should return valid nonce for historical numerical block', async () => {
-    restMock
-      .onGet(contractResultsPath)
-      .reply(200, JSON.stringify({ from: mockData.account.evm_address, nonce: mockData.account.ethereum_nonce - 1 }));
-    const accountPathContractResultsAddress = `accounts/${mockData.account.evm_address}${NO_TRANSACTIONS}`;
-    restMock
-      .onGet(accountPathContractResultsAddress)
-      .reply(200, JSON.stringify({ ...mockData.account, transactions: [defaultEthereumTransactions[0]] }));
-    const nonce = await ethImpl.getTransactionCount(mockData.account.evm_address, blockNumberHex, requestDetails);
-    expect(nonce).to.exist;
-    expect(nonce).to.equal(numberTo0x(mockData.account.ethereum_nonce));
+    expect(nonce).to.equal(numberTo0x(5));
   });
 
   it('should throw for -1 invalid block tag', async () => {
@@ -341,15 +314,10 @@ describe('@ethGetTransactionCount eth_getTransactionCount spec', async function 
   it('should return nonce when block hash is passed', async () => {
     const blockHash = mockData.blocks.blocks[2].hash;
     restMock.onGet(`blocks/${blockHash}`).reply(200, JSON.stringify(mockData.blocks.blocks[2]));
-    restMock.onGet(`${contractResultsPath}`).reply(200, JSON.stringify(defaultDetailedContractResults));
 
-    const accountPathContractResultsAddress = `accounts/${defaultDetailedContractResults.from}${NO_TRANSACTIONS}`;
-    restMock
-      .onGet(accountPathContractResultsAddress)
-      .reply(200, JSON.stringify({ ...mockData.account, transactions: [defaultEthereumTransactions[0]] }));
     const nonce = await ethImpl.getTransactionCount(MOCK_ACCOUNT_ADDR, blockHash, requestDetails);
-    expect(nonce).to.exist;
-    expect(nonce).to.equal(numberTo0x(2));
+
+    expect(nonce).to.equal(numberTo0x(defaultDetailedContractResults.nonce + 1));
   });
 
   describe('getTransactionCounts (pending)', () => {
