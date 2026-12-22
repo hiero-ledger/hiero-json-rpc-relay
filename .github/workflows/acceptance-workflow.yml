@@ -187,7 +187,9 @@ jobs:
           NS="$(kubectl get ns -o name | sed 's|^namespace/||' | grep 'hiero' | head -n1)"
           mkdir -p mirror-node-logs
           kubectl get pods -n "${NS}" -o wide > mirror-node-logs/pods.txt 2>&1 || true
-          for pod in $(kubectl get pods -n "${NS}" --no-headers -o custom-columns=:metadata.name | grep -E 'mirror|web3'); do
+          # block-node and network-node (consensus) are included so a mirror node importer that cannot get a block
+          # from the block node can be explained from the block node's side, not only from the importer's
+          for pod in $(kubectl get pods -n "${NS}" --no-headers -o custom-columns=:metadata.name | grep -E 'mirror|web3|block-node|network-node'); do
             kubectl logs -n "${NS}" "${pod}" --all-containers --tail=5000 > "mirror-node-logs/${pod}.log" 2>&1 || true
             kubectl describe pod -n "${NS}" "${pod}" > "mirror-node-logs/${pod}.describe.txt" 2>&1 || true
           done
