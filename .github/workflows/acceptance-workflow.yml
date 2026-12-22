@@ -159,6 +159,12 @@ jobs:
       - name: Start Redis
         run: docker run -d --name redis -p 6379:6379 redis:7-alpine
 
+      # `solo ... deploy` returns when the pods are up, not when the mirror node has imported the operator account
+      # and caught up. Tests started in that window fail in their setup hooks, so wait for the network first.
+      - name: Wait for the network to be ready
+        run: node --env-file=.env .github/scripts/wait-for-network-ready.js
+        timeout-minutes: 7
+
       - name: Run acceptance tests
         run: |
           if [[ -n "${OPERATOR_KEY}" ]] && [[ "${OPERATOR_KEY}" != "" ]]; then
