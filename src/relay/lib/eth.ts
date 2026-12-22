@@ -200,7 +200,7 @@ export class EthImpl implements Eth {
    */
   @rpcMethod
   @rpcParamValidationRules({
-    0: { type: 'hex', required: true },
+    0: { type: 'quantity', required: true },
     1: { type: 'blockNumber', required: true },
     2: { type: 'rewardPercentiles', required: false },
   })
@@ -350,7 +350,7 @@ export class EthImpl implements Eth {
    */
   @rpcMethod
   @rpcParamValidationRules({
-    0: { type: 'hex', required: true },
+    0: { type: 'quantity', required: true },
   })
   async getFilterLogs(filterId: string, requestDetails: RequestDetails): Promise<Log[]> {
     return this.filterService.getFilterLogs(filterId, requestDetails);
@@ -368,7 +368,7 @@ export class EthImpl implements Eth {
    */
   @rpcMethod
   @rpcParamValidationRules({
-    0: { type: 'hex', required: true },
+    0: { type: 'quantity', required: true },
   })
   async getFilterChanges(filterId: string, requestDetails: RequestDetails): Promise<string[] | Log[]> {
     return this.filterService.getFilterChanges(filterId, requestDetails);
@@ -400,7 +400,7 @@ export class EthImpl implements Eth {
    */
   @rpcMethod
   @rpcParamValidationRules({
-    0: { type: 'hex', required: true },
+    0: { type: 'quantity', required: true },
   })
   async uninstallFilter(filterId: string): Promise<boolean> {
     return this.filterService.uninstallFilter(filterId);
@@ -452,7 +452,7 @@ export class EthImpl implements Eth {
   @rpcMethod
   @rpcParamValidationRules({
     0: { type: 'blockHash', required: false },
-    1: { type: 'hex', required: false },
+    1: { type: 'quantity', required: false },
   })
   getUncleByBlockHashAndIndex(blockHash: string, index: string): null {
     return this.blockService.getUncleByBlockHashAndIndex(blockHash, index);
@@ -471,7 +471,7 @@ export class EthImpl implements Eth {
   @rpcMethod
   @rpcParamValidationRules({
     0: { type: 'blockNumber', required: false },
-    1: { type: 'hex', required: false },
+    1: { type: 'quantity', required: false },
   })
   getUncleByBlockNumberAndIndex(blockNumOrTag: string, index: string): null {
     return this.blockService.getUncleByBlockNumberAndIndex(blockNumOrTag, index);
@@ -812,7 +812,7 @@ export class EthImpl implements Eth {
   @rpcMethod
   @rpcParamValidationRules({
     0: { type: 'blockHash', required: true },
-    1: { type: 'hex', required: true },
+    1: { type: 'quantity', required: true },
   })
   @cache()
   async getTransactionByBlockHashAndIndex(
@@ -837,7 +837,7 @@ export class EthImpl implements Eth {
   @rpcMethod
   @rpcParamValidationRules({
     0: { type: 'blockNumber', required: true },
-    1: { type: 'hex', required: true },
+    1: { type: 'quantity', required: true },
   })
   @cache({
     skipParams: [{ index: '0', value: constants.NON_CACHABLE_BLOCK_PARAMS }],
