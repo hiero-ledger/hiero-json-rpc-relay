@@ -537,6 +537,21 @@ const _CONFIG = {
     required: false,
     defaultValue: 25,
   },
+  MIRROR_NODE_DNS_QUERY_TIMEOUT_MS: {
+    type: 'number',
+    required: false,
+    defaultValue: 1000,
+    // Node accepts 0, but then c-ares uses its own, longer timeouts
+    validation: (value: number) =>
+      (Number.isInteger(value) && value >= 1) || 'MIRROR_NODE_DNS_QUERY_TIMEOUT_MS must be an integer of 1 or greater.',
+  },
+  MIRROR_NODE_DNS_QUERY_TRIES: {
+    type: 'number',
+    required: false,
+    defaultValue: 2,
+    validation: (value: number) =>
+      (Number.isInteger(value) && value >= 1) || 'MIRROR_NODE_DNS_QUERY_TRIES must be an integer of 1 or greater.',
+  },
   MIRROR_NODE_HTTP_KEEP_ALIVE: {
     type: 'boolean',
     required: false,

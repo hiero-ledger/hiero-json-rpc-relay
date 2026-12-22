@@ -13,7 +13,7 @@ import Axios, {
   type InternalAxiosRequestConfig,
 } from 'axios';
 import axiosRetry, { type IAxiosRetryConfig } from 'axios-retry';
-import { install as betterLookupInstall } from 'better-lookup';
+import dns from 'dns';
 import http from 'http';
 import https from 'https';
 import JSONBigInt from 'json-bigint';
@@ -77,6 +77,7 @@ import {
 import { estimateLogsResponseSize, ResponseSizeBudget } from '../utils/responseSizeBudget';
 import constants from './../constants';
 import type { ICacheClient } from './cache/ICacheClient';
+import { createMirrorNodeDnsLookup } from './mirrorNodeDnsLookup';
 import { attemptSocketOf, attemptTimingsOf, type HttpAttemptTimings, timeRequestsOf } from './mirrorNodeHttpTimings';
 import type { IOpcodesResponse } from './models/IOpcodesResponse';
 import type { IPrestateResponse } from './models/IPrestateResponse';
@@ -463,8 +464,9 @@ export class MirrorNodeClient {
     });
 
     if (useCacheableDnsLookup) {
-      betterLookupInstall(httpAgent as Parameters<typeof betterLookupInstall>[0]);
-      betterLookupInstall(httpsAgent as Parameters<typeof betterLookupInstall>[0]);
+      const dnsLookup = createMirrorNodeDnsLookup();
+      dnsLookup.install(httpAgent);
+      dnsLookup.install(httpsAgent);
     }
     const onNewSocket = (): void => this.countInThisTick('new_sockets');
     timeRequestsOf(httpAgent, onNewSocket);
@@ -1167,9 +1169,12 @@ export class MirrorNodeClient {
     );
   }
 
-  /** Axios reports its own MIRROR_NODE_TIMEOUT expiry as ECONNABORTED, or ETIMEDOUT when clarifyTimeoutError is on. */
+  /**
+   * Axios reports its own MIRROR_NODE_TIMEOUT expiry as ECONNABORTED, or ETIMEDOUT when clarifyTimeoutError is on. A DNS
+   * query that got no reply fails with ETIMEOUT.
+   */
   private static isTimeoutError(error: { code?: string }): boolean {
-    return error.code === AxiosError.ECONNABORTED || error.code === AxiosError.ETIMEDOUT;
+    return error.code === AxiosError.ECONNABORTED || error.code === AxiosError.ETIMEDOUT || error.code === dns.TIMEOUT;
   }
 
   /**

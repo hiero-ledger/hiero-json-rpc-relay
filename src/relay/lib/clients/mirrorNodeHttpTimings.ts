@@ -142,7 +142,12 @@ function onRequestCreated(message: unknown): void {
 
     if (socket.connecting) {
       onNewSocket();
-      socket.once('lookup', () => (marks.lookup = performance.now()));
+      socket.once('lookup', (error: Error | null) => {
+        // also emitted for a failed lookup, which must stay in the `dns` phase
+        if (!error) {
+          marks.lookup = performance.now();
+        }
+      });
       socket.once('connect', () => {
         marks.connect = performance.now();
         readEndpoints();
