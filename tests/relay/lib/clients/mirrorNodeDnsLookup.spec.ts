@@ -158,6 +158,19 @@ describe('Mirror Node DNS lookup', function () {
       await expectTimeout(lookup);
     });
 
+    withOverriddenEnvsInMochaTest({ MIRROR_NODE_DNS_QUERY_TIMEOUT_MS: 200, MIRROR_NODE_DNS_QUERY_TRIES: 3 }, () => {
+      it('uses the configured timeout and tries', async () => {
+        dnsServer.stall();
+        const start = Date.now();
+
+        await expect(newLookup().lookupAsync(host)).to.be.rejected;
+
+        // 3 tries with the default timeout take at least 3 s
+        expect(Date.now() - start).to.be.below(2000);
+        expect(dnsServer.queries.A).to.equal(3);
+      });
+    });
+
     for (const reply of ['none', 'servFail'] as const) {
       it(`uses the IPv4 address when the AAAA query fails (${reply})`, async () => {
         dnsServer.replies.AAAA = reply;

@@ -322,6 +322,16 @@ describe('ValidationService tests', async function () {
         reject: [0, -1, NaN],
       },
       {
+        key: 'MIRROR_NODE_DNS_QUERY_TIMEOUT_MS',
+        accept: [1, 1000],
+        reject: [0, -1, 1.5, NaN],
+      },
+      {
+        key: 'MIRROR_NODE_DNS_QUERY_TRIES',
+        accept: [1, 2],
+        reject: [0, -1, 1.5, NaN],
+      },
+      {
         key: 'MIRROR_NODE_HTTP_MAX_FREE_SOCKETS',
         accept: [1, 256],
         reject: [0, -1, 1.5, NaN],
