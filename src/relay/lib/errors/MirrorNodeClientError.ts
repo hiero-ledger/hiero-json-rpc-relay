@@ -22,6 +22,8 @@ export class MirrorNodeClientError extends Error {
 
   static readonly ErrorCodes = {
     ECONNABORTED: 504,
+    /** A DNS query that got no reply, see `dns.TIMEOUT`. */
+    ETIMEOUT: 504,
     ECONNREFUSED: 567,
     NOT_SUPPORTED: 501,
   } as const;
