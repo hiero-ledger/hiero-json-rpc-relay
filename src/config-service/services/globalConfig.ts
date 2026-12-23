@@ -555,6 +555,16 @@ const _CONFIG = {
     required: false,
     defaultValue: 1000,
   },
+  MIRROR_NODE_HTTP_MAX_FREE_SOCKETS: {
+    type: 'number',
+    required: false,
+    // Node's own default, so leaving this unset keeps the agents' behaviour unchanged
+    defaultValue: 256,
+    // Node silently turns 0 into 256 and accepts negative or fractional values, so reject them here
+    validation: (value: number) =>
+      (Number.isInteger(value) && value >= 1) ||
+      'MIRROR_NODE_HTTP_MAX_FREE_SOCKETS must be an integer of 1 or greater.',
+  },
   MIRROR_NODE_HTTP_MAX_SOCKETS: {
     type: 'number',
     required: false,

@@ -168,6 +168,42 @@ describe('MirrorNodeClient HTTP phase metrics', function () {
     });
   });
 
+  describe('idle sockets kept per host', () => {
+    /** Runs `count` concurrent calls, so each needs its own socket, then returns the rest agent's free sockets. */
+    const concurrentCalls = async (client: MirrorNodeClient, registry: Registry, count: number): Promise<number> => {
+      await Promise.all(Array.from({ length: count }, () => client.get('network/fees', pathLabel, requestDetails)));
+      // let the agent finish handling the freed sockets before reading the gauge
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const { values } = await metric(registry, 'rpc_relay_mirror_node_agent_sockets');
+      return values.find((value) => value.labels.client === 'rest' && value.labels.state === 'free')!.value;
+    };
+
+    it('keeps every freed socket alive by default, so the next burst reuses them all', async () => {
+      const registry = new Registry();
+      const client = newClient(registry);
+      responseDelayMs = 50;
+
+      expect(await concurrentCalls(client, registry, 3)).to.equal(3);
+      expect(await concurrentCalls(client, registry, 3)).to.equal(3);
+
+      expect(await attempts(registry)).to.deep.equal({ new: 3, reused: 3 });
+    });
+
+    withOverriddenEnvsInMochaTest({ MIRROR_NODE_HTTP_MAX_FREE_SOCKETS: 1 }, () => {
+      it('closes freed sockets above the limit, so the next burst opens new ones', async () => {
+        const registry = new Registry();
+        const client = newClient(registry);
+        responseDelayMs = 50;
+
+        expect(await concurrentCalls(client, registry, 3)).to.equal(1);
+        expect(await concurrentCalls(client, registry, 3)).to.equal(1);
+
+        // the second burst reused the one kept socket and had to open two new ones
+        expect(await attempts(registry)).to.deep.equal({ new: 5, reused: 1 });
+      });
+    });
+  });
+
   // no retries, so each call is one attempt that times out (CI's test.env sets MIRROR_NODE_RETRIES=3)
   withOverriddenEnvsInMochaTest(
     { MIRROR_NODE_HTTP_MAX_SOCKETS: 1, MIRROR_NODE_TIMEOUT: 150, MIRROR_NODE_RETRIES: 0 },

@@ -322,6 +322,11 @@ describe('ValidationService tests', async function () {
         reject: [0, -1, NaN],
       },
       {
+        key: 'MIRROR_NODE_HTTP_MAX_FREE_SOCKETS',
+        accept: [1, 256],
+        reject: [0, -1, 1.5, NaN],
+      },
+      {
         key: 'MIRROR_NODE_HTTP_MAX_SOCKETS',
         accept: [1, 300],
         reject: [0, -1, 1.5, NaN],

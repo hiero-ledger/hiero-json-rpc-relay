@@ -160,6 +160,34 @@ describe('MirrorNodeClient', async function () {
       await client.transactionTimestampIndex.setMany([['0xaaa', '1786958468.715212954']]);
       expect(await index.get('0xaaa')).to.equal('1786958468.715212954');
     });
+
+    describe('MIRROR_NODE_HTTP_MAX_FREE_SOCKETS', () => {
+      /** The `maxFreeSockets` of the http and https agents behind the rest and web3 clients. */
+      const agentMaxFreeSockets = (): number[] => {
+        const { localRegistry, localLogger, localCache } = buildLocalClientDeps();
+        // no axios instance passed in, so the client builds its own agents from the config
+        const client = new MirrorNodeClient(
+          ConfigService.get('MIRROR_NODE_URL'),
+          localLogger,
+          localRegistry,
+          localCache,
+        );
+        return [client['restClient'], client['web3Client']].flatMap((axiosClient) => [
+          axiosClient.defaults.httpAgent.maxFreeSockets,
+          axiosClient.defaults.httpsAgent.maxFreeSockets,
+        ]);
+      };
+
+      it("defaults to Node's own 256 on both agents, so leaving it unset changes nothing", () => {
+        expect(agentMaxFreeSockets()).to.deep.equal([256, 256, 256, 256]);
+      });
+
+      withOverriddenEnvsInMochaTest({ MIRROR_NODE_HTTP_MAX_FREE_SOCKETS: 1000 }, () => {
+        it('passes the configured value to both the http and the https agent', () => {
+          expect(agentMaxFreeSockets()).to.deep.equal([1000, 1000, 1000, 1000]);
+        });
+      });
+    });
   });
 
   describe('isChildContractRecord', () => {
