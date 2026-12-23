@@ -11113,7 +11113,7 @@
             "type": "prometheus",
             "uid": "grafanacloud-prom"
           },
-          "description": "New Mirror Node connections as a percentage of requests, retries included, per pod. A high share means connections are not reused, which costs extra TCP and TLS handshakes and more ports on a NAT gateway. It does not depend on traffic, so a busy pod can open many connections with a low share. With WORKERS_POOL_ENABLED, only the main thread is reported: worker threads keep their own connections, unexported.",
+          "description": "New connections opened to the Mirror Node, divided by requests sent (retries included), per pod. Lower is better: 1% means about 100 requests per new connection. A high value means connections are not being reused, which costs extra TCP and TLS handshakes and more ports on a NAT gateway. It does not show how many connections are open. With WORKERS_POOL_ENABLED, only the main thread is reported: worker threads keep their own connections, unexported.",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -11202,7 +11202,7 @@
               "refId": "A"
             }
           ],
-          "title": "Mirror Node Requests on a New Connection by Pod (%)",
+          "title": "Mirror Node New Connections / Requests by Pod (%)",
           "type": "timeseries"
         }
       ],
