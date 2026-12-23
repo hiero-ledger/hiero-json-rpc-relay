@@ -73,12 +73,12 @@ function extractUnquotedIp(value: string, start: number): string {
  * @returns The raw extracted IP string, or `null` if the `for=` parameter is absent or malformed.
  */
 function extractIpFromForEntry(entry: string): string | null {
-  // Find the 'for=' parameter using safe string parsing
-  const forIndex = entry.toLowerCase().indexOf('for=');
-  if (forIndex === -1) return null;
+  // Find the 'for=' parameter at a valid RFC 7239 parameter boundary
+  const forMatch = /(?:^|[;\s])for=/i.exec(entry);
+  if (!forMatch) return null;
 
   // Extract the value after 'for='
-  const valueStart = forIndex + 4; // Length of 'for='
+  const valueStart = forMatch.index + forMatch[0].length;
   if (valueStart >= entry.length) return null;
 
   const char = entry[valueStart];

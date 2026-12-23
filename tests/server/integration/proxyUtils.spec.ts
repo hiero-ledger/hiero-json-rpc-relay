@@ -370,4 +370,9 @@ describe('proxyUtils', () => {
       it('should log the active mode once', () => expectModeLoggedOnce('DIRECT_PEER'));
     });
   });
+
+  it('should match for= only at RFC 7239 parameter boundaries', () => {
+    expect(parseForwardedHeader('proto=https;x-for=1.2.3.4;for=203.0.113.5')).to.equal('203.0.113.5');
+    expect(parseForwardedHeader('x-for=1.2.3.4;proto=https')).to.be.null;
+  });
 });
