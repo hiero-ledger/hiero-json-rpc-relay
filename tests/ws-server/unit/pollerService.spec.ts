@@ -602,6 +602,42 @@ describe('PollerService', async function () {
 
       expect(sent(callback)).to.deep.equal(['0x01']);
     });
+
+    it('should keep sending logs and newHeads when filtering logs for one subscription fails', async () => {
+      const errorSpy = sandbox.spy(logger, 'error');
+      const badFilters = { topics: [[[TRANSFER]]] };
+      const before = await subscribe({ topics: [TRANSFER] });
+      await subscribe(badFilters);
+      const after = await subscribe({ address: EVM_ADDRESS });
+      const newHeads = await subscribe({}, 'newHeads');
+
+      await mine('0x01');
+      await mine('0x02');
+
+      expect(sent(before)).to.deep.equal(['0x01', '0x02']);
+      expect(sent(after)).to.deep.equal(['0x01', '0x02']);
+      expect(newHeads.calledTwice).to.be.true;
+      expect(fetchedRanges()).to.deep.equal([
+        [101, 101],
+        [102, 102],
+      ]);
+
+      const badTag = JSON.stringify({ event: 'logs', filters: badFilters });
+      expect(errorSpy.calledWithMatch(sinon.match.instanceOf(TypeError), sinon.match('Failed to send logs'), badTag)).to
+        .be.true;
+    });
+
+    it('should keep sending logs to other subscriptions when one subscription callback throws', async () => {
+      const failing = sinon.stub().throws(new Error('Connection is closed'));
+      poller.add(JSON.stringify({ event: 'logs', filters: { topics: [TRANSFER] } }), failing);
+      const other = await subscribe({ address: EVM_ADDRESS });
+
+      await mine('0x01');
+      await mine('0x02');
+
+      expect(failing.calledTwice).to.be.true;
+      expect(sent(other)).to.deep.equal(['0x01', '0x02']);
+    });
   });
 
   describe('metrics', () => {
