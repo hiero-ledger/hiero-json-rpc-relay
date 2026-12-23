@@ -512,19 +512,26 @@ describe('@api-batch-3 RPC Server Acceptance Tests', function () {
       it('@release should be able to call eth_getFilterChanges for NEW_BLOCK filter', async function () {
         const filterId = await relay.call(RelayCalls.ETH_ENDPOINTS.ETH_NEW_BLOCK_FILTER, []);
 
-        await new Promise((r) => setTimeout(r, 4000));
-        const result = await relay.call(RelayCalls.ETH_ENDPOINTS.ETH_GET_FILTER_CHANGES, [filterId]);
-        expect(result).to.exist;
-        expect(result.length).to.gt(0, 'returns the latest block hashes');
+        // A filter only reports blocks produced since the previous poll, and block production is not on a fixed
+        // schedule, so poll until a block shows up rather than sleeping and hoping one arrived.
+        const pollForNewBlocks = async (): Promise<string[]> => {
+          let hashes: string[] = [];
+          await Utils.waitUntil(
+            async () => {
+              hashes = await relay.call(RelayCalls.ETH_ENDPOINTS.ETH_GET_FILTER_CHANGES, [filterId]);
+              return hashes?.length > 0;
+            },
+            { description: 'eth_getFilterChanges to return a new block hash' },
+          );
+          return hashes;
+        };
 
+        const result = await pollForNewBlocks();
         result.forEach((hash: string) => {
           expect(RelayAssertions.validateHash(hash, 64)).to.eq(true);
         });
 
-        await new Promise((r) => setTimeout(r, 2000));
-        const result2 = await relay.call(RelayCalls.ETH_ENDPOINTS.ETH_GET_FILTER_CHANGES, [filterId]);
-        expect(result2).to.exist;
-        expect(result2.length).to.be.greaterThanOrEqual(1);
+        const result2 = await pollForNewBlocks();
         expect(RelayAssertions.validateHash(result2[0], 64)).to.eq(true);
       });
     });
