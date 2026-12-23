@@ -243,6 +243,11 @@ export default class ServicesClient {
     const accountInfo = (await this.executeQuery(new AccountInfoQuery().setAccountId(accountId)))!;
     const servicesClient = new ServicesClient(this.network, accountInfo.accountId.toString(), privateKey.toString());
 
+    // The consensus node knows the account now, but the mirror node, and so the relay's gas estimation, only learns
+    // of it once it has imported the creating transaction. Callers send from this account straight away, and until
+    // then `eth_estimateGas` fails with "Sender account not found". `MirrorClient.get` retries 404s.
+    await global.mirrorNode.get(`/accounts/${accountInfo.accountId.toString()}`);
+
     let wallet: ethers.Wallet;
     if (provider) {
       wallet = new ethers.Wallet(privateKey.toStringRaw(), provider);
