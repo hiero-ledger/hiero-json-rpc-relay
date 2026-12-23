@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { JsonRpcError, predefined } from '../errors/JsonRpcError';
+import * as Constants from './constants';
 import { type IObjectSchema } from './objectTypes';
-import { TYPES } from './types';
+import { type ParamTypeValidator, TYPES } from './types';
 
 export function validateObject<T extends object>(object: T, filters: IObjectSchema): boolean {
   const properties = object as Record<string, unknown>;
@@ -20,18 +21,16 @@ export function validateObject<T extends object>(object: T, filters: IObjectSche
         const result = TYPES[validation.type].test(param, validation.innerType);
 
         if (!result) {
-          const paramString = typeof param === 'object' ? JSON.stringify(param) : param;
           throw predefined.INVALID_PARAMETER(
             `'${property}' for ${filters.name}`,
-            `${TYPES[validation.type].error}, value: ${paramString}`,
+            `${describeViolation(TYPES[validation.type], param)}, value: ${stringifyParam(param)}`,
           );
         }
       } catch (error) {
         if (error instanceof JsonRpcError) {
-          const paramString = typeof param === 'object' ? JSON.stringify(param) : param;
           throw predefined.INVALID_PARAMETER(
             `'${property}' for ${filters.name}`,
-            `${TYPES[validation.type].error}, value: ${paramString}`,
+            `${describeViolation(TYPES[validation.type], param)}, value: ${stringifyParam(param)}`,
           );
         }
 
@@ -58,4 +57,22 @@ export function requiredIsMissing(param: unknown, required: boolean | undefined)
 
 export function isValidAndNonNullableParam(param: unknown, nullable: boolean): boolean {
   return param !== undefined && (param !== null || !nullable);
+}
+
+/**
+ * Returns the validator's explanation of why a value was rejected, or its generic error when it has none.
+ */
+export function describeViolation(validator: ParamTypeValidator, param: unknown): string {
+  return validator.explain ? validator.explain(param) : validator.error;
+}
+
+/**
+ * Renders a parameter for an error message, serializing objects and arrays as JSON. Long values are cut,
+ * so that a rejected oversized parameter is not sent back in full.
+ */
+export function stringifyParam(param: unknown): string {
+  const text = String(typeof param === 'object' ? JSON.stringify(param) : param);
+  return text.length > Constants.ERROR_VALUE_MAX_LENGTH
+    ? `${text.slice(0, Constants.ERROR_VALUE_MAX_LENGTH)}... (${text.length} characters)`
+    : text;
 }

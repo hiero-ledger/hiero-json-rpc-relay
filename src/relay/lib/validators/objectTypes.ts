@@ -177,53 +177,70 @@ export const OBJECTS_VALIDATIONS: { [key: string]: IObjectSchema } = {
         nullable: true,
       },
       gas: {
-        type: 'hex',
+        type: 'quantity',
         nullable: false,
       },
       gasPrice: {
-        type: 'hex',
+        type: 'quantity',
         nullable: false,
       },
       maxPriorityFeePerGas: {
-        type: 'hex',
+        type: 'quantity',
         nullable: false,
       },
       maxFeePerGas: {
-        type: 'hex',
+        type: 'quantity',
         nullable: false,
       },
       value: {
-        type: 'hex',
+        type: 'quantity',
         nullable: false,
       },
       data: {
-        type: 'hexEvenLength',
+        type: 'callData',
         nullable: true,
       },
       type: {
-        type: 'hex',
+        type: 'byte',
         nullable: false,
       },
       chainId: {
-        type: 'hex',
+        type: 'quantity',
         nullable: false,
       },
       nonce: {
-        type: 'hex',
+        type: 'quantity',
         nullable: false,
       },
       input: {
-        type: 'hex',
+        type: 'callData',
         nullable: false,
       },
       accessList: {
         type: 'array',
+        innerType: 'accessListEntry',
         nullable: false,
       },
       authorizationList: {
         type: 'array',
         innerType: 'authorizationListEntry',
         nullable: false,
+      },
+    },
+  },
+  accessListEntry: {
+    name: 'AccessListEntry',
+    properties: {
+      address: {
+        type: 'address',
+        nullable: false,
+        required: true,
+      },
+      storageKeys: {
+        type: 'array',
+        innerType: 'hash32',
+        nullable: false,
+        required: true,
       },
     },
   },
@@ -236,12 +253,12 @@ export const OBJECTS_VALIDATIONS: { [key: string]: IObjectSchema } = {
         required: true,
       },
       chainId: {
-        type: 'hex',
+        type: 'quantity',
         nullable: false,
         required: true,
       },
       nonce: {
-        type: 'hex',
+        type: 'quantity',
         nullable: false,
         required: true,
       },
