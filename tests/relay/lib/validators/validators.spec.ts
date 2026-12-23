@@ -498,6 +498,22 @@ describe('Validator', async () => {
 
     const topic = '0x790673a87ac19773537b2553e1dc7c451f659e0f75d1b69a706ad42d25cbdb55';
 
+    it('throws an error if a topic is nested deeper than a list of topics', async () => {
+      const threeLevels = [[[topic]]];
+      const fourLevels = [null, [[[topic]]]];
+
+      expect(() => validateParams([threeLevels], validation)).to.throw(
+        expectInvalidParam(0, topicsError, JSON.stringify(threeLevels)),
+      );
+      expect(() => validateParams([fourLevels], validation)).to.throw(
+        expectInvalidParam(0, topicsError, JSON.stringify(fourLevels)),
+      );
+    });
+
+    it('does not throw an error on a mix of a topic, null and a list of topics', async () => {
+      expect(validateParams([[topic, null, [topic, null]]], validation)).to.eq(undefined);
+    });
+
     it(`does not throw an error on ${mainConstants.LOG_TOPICS_MAX_POSITIONS} positions`, async () => {
       const positions = Array(mainConstants.LOG_TOPICS_MAX_POSITIONS).fill(topic);
 
@@ -568,6 +584,14 @@ describe('Validator', async () => {
       );
       expect(() => validateParams([[]], validation)).to.throw(expectInvalidParam(0, Constants.TOPIC_HASH_ERROR, ''));
       expect(() => validateParams([{}], validation)).to.throw(expectInvalidParam(0, Constants.TOPIC_HASH_ERROR, '{}'));
+    });
+
+    it('throws an error if topic hash is a list holding a valid hash', async () => {
+      const hash = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+
+      expect(() => validateParams([[hash]], validation)).to.throw(
+        expectInvalidParam(0, Constants.TOPIC_HASH_ERROR, JSON.stringify([hash])),
+      );
     });
 
     it('does not throw an error if topic hash is valid', async () => {

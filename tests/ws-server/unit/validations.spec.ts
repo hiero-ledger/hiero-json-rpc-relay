@@ -181,6 +181,16 @@ describe('validations unit test', async function () {
       ).to.be.eventually.rejected.and.have.property('code', -32602);
     });
 
+    it('should reject topics nested deeper than a list of topics before any Mirror Node lookup', async function () {
+      const topic = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+
+      await expect(
+        validateSubscribeEthLogsParams({ topics: [[[topic]]] }, stubMirrorNodeClient, requestDetails),
+      ).to.be.eventually.rejected.and.have.property('code', -32602);
+
+      expect(stubMirrorNodeClient.resolveEntityType.called).to.be.false;
+    });
+
     it('should be able to pass address as a string', async function () {
       stubMirrorNodeClient.resolveEntityType.resolves({ type: constants.TYPE_CONTRACT, entity: {} });
 
