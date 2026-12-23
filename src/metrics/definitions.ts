@@ -257,6 +257,13 @@ export const METRICS = {
         'and queued (requests waiting because the agent is at MIRROR_NODE_HTTP_MAX_SOCKETS)',
       labelNames: ['client', 'state'],
     }),
+    openSocketsPeak: gauge({
+      name: 'rpc_relay_mirror_node_open_sockets_peak',
+      help:
+        'Highest number of Mirror Node HTTP agent sockets open at once, active and free, since the previous scrape. ' +
+        'Includes sockets that are still connecting',
+      labelNames: ['client'],
+    }),
     logsLimiterRequests: gauge({
       name: 'rpc_relay_mirror_node_logs_limiter_requests',
       help:

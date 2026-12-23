@@ -236,6 +236,51 @@ describe('MirrorNodeClient HTTP phase metrics', function () {
     expect((await metric(registry, 'rpc_relay_mirror_node_in_flight_requests_peak')).values[0].value).to.equal(0);
   });
 
+  describe('open sockets peak', () => {
+    /** Scrapes `rpc_relay_mirror_node_open_sockets_peak`, which also starts a new peak. */
+    const scrapePeak = async (registry: Registry): Promise<Record<string, number>> => {
+      const { values } = await metric(registry, 'rpc_relay_mirror_node_open_sockets_peak');
+      return Object.fromEntries(values.map((value) => [value.labels.client as string, value.value]));
+    };
+    const burst = (client: MirrorNodeClient, length: number): Promise<unknown[]> =>
+      Promise.all(Array.from({ length }, () => client.get('network/fees', pathLabel, requestDetails)));
+
+    withOverriddenEnvsInMochaTest({ MIRROR_NODE_HTTP_KEEP_ALIVE: false }, () => {
+      it('reports a spike that is over before the scrape, once', async () => {
+        const registry = new Registry();
+        await burst(newClient(registry), 3);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+
+        const { values: sockets } = await metric(registry, 'rpc_relay_mirror_node_agent_sockets');
+        expect(sockets.every((value) => value.value === 0)).to.be.true;
+        expect(await scrapePeak(registry)).to.deep.equal({ rest: 3, web3: 0 });
+        expect(await scrapePeak(registry)).to.deep.equal({ rest: 0, web3: 0 });
+      });
+    });
+
+    withOverriddenEnvsInMochaTest({ MIRROR_NODE_HTTP_KEEP_ALIVE: true }, () => {
+      it('counts idle sockets, and does not count a reused one twice', async () => {
+        const registry = new Registry();
+        const client = newClient(registry);
+        await burst(client, 3);
+
+        expect(await scrapePeak(registry)).to.deep.equal({ rest: 3, web3: 0 });
+        await burst(client, 2);
+        expect(await scrapePeak(registry)).to.deep.equal({ rest: 3, web3: 0 });
+        await burst(client, 4);
+        expect(await scrapePeak(registry)).to.deep.equal({ rest: 4, web3: 0 });
+      });
+
+      it('keeps the peaks of the rest and web3 clients apart', async () => {
+        const registry = new Registry();
+        const client = newClient(registry);
+        await Promise.all([burst(client, 2), client.getMirrorNodeWeb3Instance().get('network/fees')]);
+
+        expect(await scrapePeak(registry)).to.deep.equal({ rest: 2, web3: 1 });
+      });
+    });
+  });
+
   it('reports the response size, and counts json-bigint parses', async () => {
     const registry = new Registry();
 
