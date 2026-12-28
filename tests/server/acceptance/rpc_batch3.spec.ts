@@ -419,6 +419,40 @@ describe('@api-batch-3 RPC Server Acceptance Tests', function () {
     });
   });
 
+  describe('eth_estimateGas at a given block', function () {
+    let blockBeforeDeploy: string;
+    let estimateGasContract: ethers.Contract;
+
+    before(async function () {
+      blockBeforeDeploy = await relay.call(RelayCall.ETH_ENDPOINTS.ETH_BLOCK_NUMBER, []);
+      estimateGasContract = await Utils.deployContract(
+        EstimateGasContract.abi,
+        EstimateGasContract.bytecode,
+        accounts[0].wallet,
+      );
+    });
+
+    it('estimates against the state at a block before the contract was deployed', async function () {
+      const tx = await estimateGasContract.deployViaCreate.populateTransaction();
+
+      const latestEstimate = await relay.call(RelayCall.ETH_ENDPOINTS.ETH_ESTIMATE_GAS, [tx, 'latest']);
+      const historicalEstimate = await relay.call(RelayCall.ETH_ENDPOINTS.ETH_ESTIMATE_GAS, [tx, blockBeforeDeploy]);
+
+      // the address has no code yet at that block, so only a plain call is estimated
+      expect(Number(historicalEstimate)).to.be.lessThan(Number(latestEstimate));
+    });
+
+    it('fails for a block beyond the head', async function () {
+      const tx = await estimateGasContract.deployViaCreate.populateTransaction();
+
+      await relay.callFailing(
+        RelayCall.ETH_ENDPOINTS.ETH_ESTIMATE_GAS,
+        [tx, '0x5f5e0ff'],
+        predefined.COULD_NOT_SIMULATE_TRANSACTION('Unknown block number'),
+      );
+    });
+  });
+
   describe('Filter API Test Suite', () => {
     const nonExstingFilter = '0x111222331';
 

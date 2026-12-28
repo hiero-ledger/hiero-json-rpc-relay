@@ -493,5 +493,35 @@ describe('cache decorator', () => {
       const result = __test__.__private.generateCacheKey('deep_method', args);
       expect(result).to.equal('deep_method_{"level1":{"level2":{"level3":{"value":"deep"}}}}');
     });
+
+    describe('with long arguments', () => {
+      const { generateCacheKey } = __test__.__private;
+      const long = 'a'.repeat(1_000_000);
+
+      for (const [label, args] of [
+        ['string', ['0x1', long]],
+        ['object', [{ data: long }, '0x1']],
+      ] as [string, unknown[]][]) {
+        it(`should replace a long ${label} argument with its digest`, () => {
+          const result = generateCacheKey('method', args);
+
+          expect(result).to.match(/_sha256:[0-9a-f]{64}(_|$)/);
+          expect(result).to.contain('_0x1');
+          expect(result.length).to.be.below(100);
+        });
+      }
+
+      it('should derive the same key for equal arguments and different keys for different ones', () => {
+        const key = generateCacheKey('method', [{ timeout: long }]);
+
+        expect(generateCacheKey('method', [{ timeout: long }])).to.equal(key);
+        expect(generateCacheKey('method', [{ timeout: `${long}a` }])).to.not.equal(key);
+      });
+
+      it('should keep an argument of exactly the maximum length as is', () => {
+        expect(generateCacheKey('method', ['a'.repeat(1024)])).to.equal(`method_${'a'.repeat(1024)}`);
+        expect(generateCacheKey('method', ['a'.repeat(1025)])).to.contain('sha256:');
+      });
+    });
   });
 });

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { predefined } from '../errors/JsonRpcError';
-import { type ParamTypeValidator, TYPES } from './types';
-import { requiredIsMissing } from './utils';
+import { TYPES } from './types';
+import { describeViolation, requiredIsMissing, stringifyParam } from './utils';
 
 /**
  * Represents a validation rule for a parameter
@@ -107,17 +107,11 @@ function validateParam(index: number | string, param: unknown, validation: IPara
       );
     }
   } else if (!paramType.test(param)) {
-    const validator: ParamTypeValidator = paramType;
-    const reason = validator.explain ? validator.explain(param) : validator.error;
-    throw predefined.INVALID_PARAMETER(index, `${reason}, value: ${stringifyParam(param)}`);
+    throw predefined.INVALID_PARAMETER(
+      index,
+      `${describeViolation(paramType, param)}, value: ${stringifyParam(param)}`,
+    );
   }
-}
-
-/**
- * Renders a parameter for an error message, serializing objects and arrays as JSON.
- */
-function stringifyParam(param: unknown): unknown {
-  return typeof param === 'object' ? JSON.stringify(param) : param;
 }
 
 export { TYPES } from './types';

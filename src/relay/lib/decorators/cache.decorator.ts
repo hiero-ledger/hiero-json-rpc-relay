@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { createHash } from 'node:crypto';
+
 import { keccak256 } from 'ethers/crypto';
 
 import { ConfigService } from '../../../config-service/services';
 import type { ICacheClient } from '../clients/cache/ICacheClient';
 import { RequestDetails } from '../types';
+
+/** Longest serialized argument written into a cache key as is; a longer one is replaced by its digest. */
+const MAX_KEY_SEGMENT_LENGTH = 1024;
 
 interface CacheSingleParam {
   index: string;
@@ -162,6 +167,16 @@ const shouldSkipCachingForNamedParams = (args: unknown[], params: CacheNamedPara
 };
 
 /**
+ * Bounds the length of a cache key segment. The caches limit how many entries they hold, not how long the
+ * keys are, so an argument of arbitrary size must not reach the key verbatim.
+ *
+ * @param segment - The serialized argument.
+ * @returns The segment itself, or its SHA-256 digest when it is longer than `MAX_KEY_SEGMENT_LENGTH`.
+ */
+const boundKeySegment = (segment: string): string =>
+  segment.length > MAX_KEY_SEGMENT_LENGTH ? `sha256:${createHash('sha256').update(segment).digest('hex')}` : segment;
+
+/**
  * Generates a unique cache key string based on the method name and argument values. It serializes each argument (excluding
  * instances of `RequestDetails`) into a string format and appends them to the method name to form the final key.
  *
@@ -170,6 +185,7 @@ const shouldSkipCachingForNamedParams = (args: unknown[], params: CacheNamedPara
  *   serialized form is lowercased first, so the same override written with checksummed and lowercase
  *   addresses shares one entry. Every field these arguments carry is hex, so case holds no meaning.
  * - Primitive values are directly appended to the key.
+ * - Any other argument longer than `MAX_KEY_SEGMENT_LENGTH` once serialized is reduced to a SHA-256 digest.
  * - Arguments of type `RequestDetails` are ignored in the key generation.
  *
  * @param methodName - The name of the method being cached.
@@ -187,11 +203,11 @@ const generateCacheKey = (methodName: string, args: unknown[], hashParams: strin
         const serialized = JSON.stringify(value);
         cacheKey += hashParams.includes(String(index))
           ? `_${keccak256(Buffer.from(serialized.toLowerCase(), 'utf8'))}`
-          : `_${serialized}`;
+          : `_${boundKeySegment(serialized)}`;
         continue;
       }
 
-      cacheKey += `_${value}`;
+      cacheKey += `_${boundKeySegment(String(value))}`;
     }
   }
 

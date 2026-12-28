@@ -248,4 +248,70 @@ describe('@release @protocol-acceptance @protocol-acceptance-account-service eth
       });
     });
   }
+
+  describe('at a block more than MAX_BLOCK_RANGE behind the head', () => {
+    let sender: AliasAccount;
+    let olderBlock: string;
+
+    // Sends one tinybar and returns the block the transaction landed in.
+    const sendTinybar = async (from: AliasAccount, to: string): Promise<string> => {
+      const gasPrice = await relay.gasPrice();
+      const nonce = await relay.getAccountNonce(from.address);
+      const signedTx = await from.wallet.signTransaction({
+        ...defaultTransaction,
+        to,
+        nonce,
+        maxPriorityFeePerGas: gasPrice,
+        maxFeePerGas: gasPrice,
+      });
+
+      const transactionHash = await relay.sendRawTransaction(signedTx);
+      const result = await mirrorNode.get(`/contracts/results/${transactionHash}`);
+
+      return numberTo0x(result.block_number);
+    };
+
+    before(async () => {
+      [sender] = await Utils.createMultipleAliasAccounts(mirrorNode, global.accounts[0], 1, initialBalance);
+
+      // The newest transaction at the older block is one the sender received, after one it sent.
+      await sendTinybar(sender, accounts[1].address);
+      olderBlock = await sendTinybar(accounts[1], sender.address);
+
+      // A later transaction moves the current nonce past the one at the older block.
+      await sendTinybar(sender, accounts[1].address);
+
+      const currentNonce = await relay.getAccountNonce(sender.address);
+      expect(currentNonce).to.equal(2);
+
+      const maxBlockRange = ConfigService.get('MAX_BLOCK_RANGE');
+      await Utils.waitUntil(
+        async () =>
+          Number(await relay.call(RelayCalls.ETH_ENDPOINTS.ETH_BLOCK_NUMBER, [])) - Number(olderBlock) >
+          maxBlockRange + 1,
+        {
+          timeoutMs: 60_000,
+          description: `block ${olderBlock} to fall more than ${maxBlockRange} blocks behind the head`,
+        },
+      );
+    });
+
+    for (const client of ALL_PROTOCOL_CLIENTS) {
+      describe(client.label, () => {
+        it('should return the nonce at that block for the EVM alias', async () => {
+          const res = await client.call(METHOD_NAME, [sender.address, olderBlock]);
+
+          expect(res).to.be.equal('0x1');
+        });
+
+        it('should return the nonce at that block for the long-zero address', async () => {
+          const longZeroAddress = Utils.idToEvmAddress(sender.accountId.toString());
+
+          const res = await client.call(METHOD_NAME, [longZeroAddress, olderBlock]);
+
+          expect(res).to.be.equal('0x1');
+        });
+      });
+    }
+  });
 });

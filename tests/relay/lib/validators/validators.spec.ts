@@ -617,6 +617,88 @@ describe('Validator', async () => {
       expect(() => validateParams([{ data: '0x1234567' }], validation)).to.throw(
         expectInvalidObject('data', Constants.EVEN_HEX_ERROR, name, '0x1234567'),
       );
+      expect(() => validateParams([{ input: '0x1234567' }], validation)).to.throw(
+        expectInvalidObject('input', Constants.EVEN_HEX_ERROR, name, '0x1234567'),
+      );
+    });
+
+    const quantityFields = ['gas', 'gasPrice', 'maxPriorityFeePerGas', 'maxFeePerGas', 'value', 'chainId', 'nonce'];
+    for (const field of quantityFields) {
+      it(`bounds the length of '${field}'`, async () => {
+        const longest = `0x${'1'.padStart(64, '0')}`;
+        const tooLong = `0x${'1'.padStart(65, '0')}`;
+
+        expect(() => validateParams([{ [field]: longest }], validation)).to.not.throw();
+        expect(() => validateParams([{ [field]: tooLong }], validation)).to.throw(
+          expectInvalidObject(field, Constants.QUANTITY_LENGTH_ERROR, name, tooLong),
+        );
+      });
+    }
+
+    it("bounds the length of 'type'", async () => {
+      expect(() => validateParams([{ type: '0x02' }], validation)).to.not.throw();
+      expect(() => validateParams([{ type: '0x002' }], validation)).to.throw(
+        expectInvalidObject('type', Constants.BYTE_ERROR, name, '0x002'),
+      );
+    });
+
+    for (const field of ['data', 'input']) {
+      it(`bounds '${field}' by CALL_DATA_SIZE_LIMIT without echoing it back`, async () => {
+        const largest = `0x${'00'.repeat(mainConstants.CALL_DATA_SIZE_LIMIT)}`;
+
+        expect(() => validateParams([{ [field]: '0x' }], validation)).to.not.throw();
+        expect(() => validateParams([{ [field]: largest }], validation)).to.not.throw();
+        expect(() => validateParams([{ [field]: `${largest}00` }], validation))
+          .to.throw(`Invalid parameter '${field}' for ${name}: ${Constants.CALL_DATA_LENGTH_ERROR}`)
+          .with.property('message')
+          .with.length.below(2 * Constants.ERROR_VALUE_MAX_LENGTH);
+      });
+    }
+
+    it('validates the entries of the accessList', async () => {
+      const address = `0x${'11'.repeat(20)}`;
+      const storageKey = `0x${'00'.repeat(32)}`;
+
+      for (const accessList of [[], [{ address, storageKeys: [] }], [{ address, storageKeys: [storageKey] }]]) {
+        expect(() => validateParams([{ accessList }], validation)).to.not.throw();
+      }
+
+      for (const entry of [
+        null,
+        'a'.repeat(100),
+        {},
+        { address },
+        { address: '0x11', storageKeys: [] },
+        { address, storageKeys: [`${storageKey}00`] },
+        { address, storageKeys: [null] },
+      ]) {
+        expect(() => validateParams([{ accessList: [entry] }], validation)).to.throw(
+          expectInvalidObject('accessList', TYPES.array.error, name, JSON.stringify([entry])),
+        );
+      }
+    });
+  });
+
+  describe('validates quantity type correctly', async () => {
+    const validation: Record<number, IParamValidation> = { 0: { type: 'quantity', required: true } };
+
+    it('accepts up to 64 digits', async () => {
+      for (const value of ['0x0', '0xA', '0x01', `0x${'f'.repeat(64)}`]) {
+        expect(() => validateParams([value], validation)).to.not.throw();
+      }
+    });
+
+    it('rejects a longer value', async () => {
+      const value = `0x${'0'.repeat(64)}1`;
+      expect(() => validateParams([value], validation)).to.throw(
+        expectInvalidParam(0, Constants.QUANTITY_LENGTH_ERROR, value),
+      );
+    });
+
+    it('rejects a value that is not hexadecimal', async () => {
+      expect(() => validateParams(['08'], validation)).to.throw(
+        expectInvalidParam(0, Constants.DEFAULT_HEX_ERROR, '08'),
+      );
     });
   });
 

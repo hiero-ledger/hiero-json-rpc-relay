@@ -22,6 +22,10 @@ export interface ParamTypeValidator {
   explain?: (param: unknown) => string;
 }
 
+const QUANTITY_PATTERN = new RegExp(`${Constants.BASE_HEX_REGEX}{0,${Constants.QUANTITY_MAX_DIGITS}}$`);
+const BYTE_PATTERN = new RegExp(`${Constants.BASE_HEX_REGEX}{1,2}$`);
+const HASH_PATTERN = new RegExp(`${Constants.BASE_HEX_REGEX}{64}$`);
+
 const isPlainObject = (param: unknown): param is Record<string, unknown> =>
   Object.prototype.toString.call(param) === '[object Object]';
 
@@ -126,6 +130,30 @@ export const TYPES = {
     test: (param: unknown): boolean =>
       new RegExp(Constants.BASE_HEX_REGEX + '*$').test(param as string) && !((param as string).length % 2),
     error: Constants.EVEN_HEX_ERROR,
+  },
+  // A JSON-RPC quantity. The specification sets no maximum length, so the bound is the widest integer the
+  // EVM knows (uint256). The specification forbids leading zeros, but they are accepted within that bound
+  // to keep serving clients that send padded values.
+  quantity: {
+    test: (param: unknown): boolean => QUANTITY_PATTERN.test(param as string),
+    error: Constants.DEFAULT_HEX_ERROR,
+    explain: (param: unknown): string =>
+      TYPES.hex.test(param) ? Constants.QUANTITY_LENGTH_ERROR : Constants.DEFAULT_HEX_ERROR,
+  },
+  byte: {
+    test: (param: unknown): boolean => BYTE_PATTERN.test(param as string),
+    error: Constants.BYTE_ERROR,
+  },
+  callData: {
+    test: (param: unknown): boolean =>
+      TYPES.hexEvenLength.test(param) && ((param as string).length - 2) / 2 <= mainConstants.CALL_DATA_SIZE_LIMIT,
+    error: Constants.EVEN_HEX_ERROR,
+    explain: (param: unknown): string =>
+      TYPES.hexEvenLength.test(param) ? Constants.CALL_DATA_LENGTH_ERROR : Constants.EVEN_HEX_ERROR,
+  },
+  hash32: {
+    test: (param: unknown): boolean => HASH_PATTERN.test(param as string),
+    error: Constants.HASH_ERROR,
   },
   hex64: {
     test: (param: unknown): boolean => new RegExp(Constants.BASE_HEX_REGEX + '{1,64}$').test(param as string),
@@ -254,6 +282,11 @@ export const TYPES = {
   yParityHex: {
     test: (param: unknown): boolean => /^0x([0-9a-fA-F]?){1,2}$/.test(param as string),
     error: 'Expected 0x-prefixed yParity value (0 for even, 1 for odd)',
+  },
+  accessListEntry: {
+    test: (param: unknown): boolean =>
+      isPlainObject(param) && validateSchema(OBJECTS_VALIDATIONS.accessListEntry, param),
+    error: 'Expected valid AccessListEntry object',
   },
   authorizationListEntry: {
     test: (param: unknown): boolean => {
