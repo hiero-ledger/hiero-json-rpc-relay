@@ -8,13 +8,6 @@
  * without revert data, block lookups that miss), and one failed hook fails every test in the job.
  *
  * All checks must pass in the same poll, so a check that passed earlier cannot mask one that has regressed.
- *
- * Environment:
- *   OPERATOR_ID_MAIN            required, account whose balance the relay checks on startup
- *   MIRROR_NODE_URL             default http://127.0.0.1:5551
- *   READY_TIMEOUT_MS            default 300000, give up after this long
- *   READY_POLL_INTERVAL_MS      default 3000
- *   READY_MAX_INGEST_LAG_MS     default 30000, newest mirror transaction may be at most this old
  */
 'use strict';
 
