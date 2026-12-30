@@ -377,6 +377,7 @@ export class MirrorNodeClient {
    */
   private readonly mirrorPhaseHistogram: Histogram;
   private readonly mirrorUpstreamHistogram: Histogram;
+  private readonly contractCallGasLimitHistogram: Histogram;
   private readonly mirrorAttemptCounter: Counter;
   private readonly mirrorInFlightGauge: Gauge;
   private readonly mirrorTickBurstHistogram: Histogram;
@@ -596,6 +597,7 @@ export class MirrorNodeClient {
     };
     this.mirrorPhaseHistogram = metricsFactory.histogram(METRICS.mirrorNode.phaseDuration);
     this.mirrorUpstreamHistogram = metricsFactory.histogram(METRICS.mirrorNode.upstreamDuration);
+    this.contractCallGasLimitHistogram = metricsFactory.histogram(METRICS.mirrorNode.contractCallGasLimit);
     this.mirrorAttemptCounter = metricsFactory.counter(METRICS.mirrorNode.attempts);
     this.mirrorInFlightGauge = metricsFactory.gauge(METRICS.mirrorNode.inFlight);
     this.mirrorTickBurstHistogram = metricsFactory.histogram(METRICS.mirrorNode.tickBurst);
@@ -809,9 +811,11 @@ export class MirrorNodeClient {
     const retriedAttempts: HttpAttemptTimings[] = [];
     let failedAttempts = 0;
     let parseMs = 0;
+    let responseSize: number | undefined;
     const onParsed = (ms: number, body: unknown): void => {
       parseMs += ms;
       if (typeof body === 'string') {
+        responseSize = body.length;
         this.mirrorResponseSizeHistogram.labels(pathLabel).observe(body.length);
       }
     };
@@ -886,7 +890,14 @@ export class MirrorNodeClient {
       }
 
       const ms = Date.now() - start;
-      this.observeCallPhases(pathLabel, retriedAttempts, attemptTimingsOf(response.request), parseMs, callStart);
+      const upstreamMs = this.observeCallPhases(
+        pathLabel,
+        retriedAttempts,
+        attemptTimingsOf(response.request),
+        parseMs,
+        callStart,
+      );
+      this.logIfSlow(pathLabel, response.status, upstreamMs, responseSize, data);
       if (this.logger.isLevelEnabled('debug')) {
         this.logger.debug(
           `Successfully received response from mirror node server: method=%s, path=%s, status=%s, duration:%sms, data:%s`,
@@ -924,7 +935,8 @@ export class MirrorNodeClient {
       // Record metrics
       const failedRequest = (error as { request?: unknown }).request;
       const lastAttempt = attemptTimingsOf(failedRequest);
-      this.observeCallPhases(pathLabel, retriedAttempts, lastAttempt, parseMs, callStart);
+      const upstreamMs = this.observeCallPhases(pathLabel, retriedAttempts, lastAttempt, parseMs, callStart);
+      this.logIfSlow(pathLabel, effectiveStatusCode, upstreamMs, responseSize, data);
       this.addLabelToMirrorResponseHistogram(pathLabel, effectiveStatusCode.toString(), ms);
       this.addLabelToMirrorErrorCodeCounter(pathLabel, effectiveStatusCode.toString());
       if (MirrorNodeClient.isTimeoutError(axiosError)) {
@@ -1058,6 +1070,7 @@ export class MirrorNodeClient {
    * @param lastAttempt - The attempt that produced the response or the final error.
    * @param parseMs - Time spent parsing response bodies, over all attempts.
    * @param callStart - `performance.now()` when the call started.
+   * @returns The upstream latency of the slowest attempt that reached the Mirror Node, or `undefined` when none did.
    */
   private observeCallPhases(
     pathLabel: string,
@@ -1065,13 +1078,14 @@ export class MirrorNodeClient {
     lastAttempt: HttpAttemptTimings | undefined,
     parseMs: number,
     callStart: number,
-  ): void {
+  ): number | undefined {
     const attempts = lastAttempt ? [...retriedAttempts, lastAttempt] : retriedAttempts;
     if (attempts.length === 0) {
-      return;
+      return undefined;
     }
     const totalMs = performance.now() - callStart;
     let accountedMs = parseMs;
+    let slowestUpstreamMs: number | undefined;
     for (const attempt of attempts) {
       this.mirrorAttemptCounter.labels(pathLabel, attempt.socketKind).inc();
       for (const [phase, phaseMs] of Object.entries(attempt.phases)) {
@@ -1080,11 +1094,72 @@ export class MirrorNodeClient {
       }
       // An attempt that never got a ready socket did not reach the Mirror Node, so it says nothing about its latency.
       if (attempt.phases.ttfb !== undefined) {
-        this.mirrorUpstreamHistogram.labels(pathLabel).observe(attempt.phases.ttfb + (attempt.phases.download ?? 0));
+        const upstreamMs = attempt.phases.ttfb + (attempt.phases.download ?? 0);
+        this.mirrorUpstreamHistogram.labels(pathLabel).observe(upstreamMs);
+        slowestUpstreamMs = Math.max(slowestUpstreamMs ?? 0, upstreamMs);
       }
     }
     this.mirrorPhaseHistogram.labels(pathLabel, 'parse').observe(parseMs);
     this.mirrorPhaseHistogram.labels(pathLabel, 'other').observe(Math.max(0, totalMs - accountedMs));
+    return slowestUpstreamMs;
+  }
+
+  /**
+   * Logs a Mirror Node call whose slowest attempt took longer than `MIRROR_NODE_SLOW_CALL_THRESHOLD_MS` upstream,
+   * so a heavy call can be found by its target contract and function. There is no counter for these calls: the
+   * default threshold is a bucket boundary of `rpc_relay_mirror_node_upstream_duration`, so attempts above it are
+   * `_count - _bucket{le="2500"}`. That matches these logs while the threshold stays at its default, except that a
+   * retried call adds every slow attempt to the histogram but logs once. For `contracts/call` the log names
+   * the RPC method, target address, 4-byte function selector, gas limit and block. It never logs the caller (`from`),
+   * the rest of the calldata or the response body, which can hold user data. The request id comes from the
+   * logger's request context.
+   *
+   * @param pathLabel - The `method` label: the mirrored request path.
+   * @param statusCode - HTTP status of the response, or the status the failure was mapped to.
+   * @param upstreamMs - Upstream latency of the slowest attempt, from {@link observeCallPhases}.
+   * @param responseBytes - Size of the response body passed to the JSON parser, if one was parsed.
+   * @param requestBody - The body sent with a POST request.
+   */
+  private logIfSlow(
+    pathLabel: string,
+    statusCode: number,
+    upstreamMs: number | undefined,
+    responseBytes: number | undefined,
+    requestBody: unknown,
+  ): void {
+    if (upstreamMs === undefined || upstreamMs <= ConfigService.get('MIRROR_NODE_SLOW_CALL_THRESHOLD_MS')) {
+      return;
+    }
+    this.logger.warn(
+      {
+        mnEndpoint: pathLabel,
+        statusCode,
+        durationMs: Math.round(upstreamMs),
+        responseBytes,
+        ...(pathLabel === MirrorNodeClient.CONTRACT_CALL_ENDPOINT
+          ? MirrorNodeClient.contractCallLogFields(requestBody as IContractCallRequest | undefined)
+          : {}),
+      },
+      'Slow mirror node call',
+    );
+  }
+
+  /**
+   * Picks the fields of a `contracts/call` body that identify the contract and function called, without user data.
+   *
+   * @param callData - The `contracts/call` request body.
+   * @returns The RPC method, target address, 4-byte function selector, gas limit and block.
+   */
+  private static contractCallLogFields(callData: IContractCallRequest | undefined): Record<string, unknown> {
+    const calldata = typeof callData?.data === 'string' ? callData.data.replace(/^0x/i, '') : '';
+    return {
+      rpcMethod: callData?.estimate ? 'eth_estimateGas' : 'eth_call',
+      to: callData?.to ?? undefined,
+      // the 4-byte function selector only, never the arguments
+      selector: calldata.length >= 8 ? `0x${calldata.slice(0, 8)}` : undefined,
+      gas: callData?.gas,
+      block: callData?.block,
+    };
   }
 
   /**
@@ -2569,6 +2644,11 @@ export class MirrorNodeClient {
     callData: IContractCallRequest,
     requestDetails: RequestDetails,
   ): Promise<IContractCallResponse | null> {
+    // Without a gas limit the Mirror Node uses its own default, which the relay does not know, so nothing is observed.
+    const gasLimit = Number(callData.gas);
+    if (callData.gas != null && Number.isFinite(gasLimit)) {
+      this.contractCallGasLimitHistogram.labels(callData.estimate ? 'eth_estimateGas' : 'eth_call').observe(gasLimit);
+    }
     return this.post(
       MirrorNodeClient.CONTRACT_CALL_ENDPOINT,
       callData,

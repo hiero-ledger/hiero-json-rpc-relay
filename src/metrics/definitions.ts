@@ -217,6 +217,14 @@ export const METRICS = {
       labelNames: ['method'],
       buckets: MIRROR_NODE_LATENCY_MS_BUCKETS,
     }),
+    contractCallGasLimit: histogram({
+      name: 'rpc_relay_eth_call_gas_limit',
+      help:
+        'Gas limit requested on Mirror Node contracts/call, by RPC method (eth_call or eth_estimateGas). This is the ' +
+        'limit the caller asked for, not the gas used: the Mirror Node does not return gas used',
+      labelNames: ['method'],
+      buckets: [21_000, 100_000, 500_000, 1_000_000, 5_000_000, 15_000_000],
+    }),
     attempts: counter({
       name: 'rpc_relay_mirror_node_attempt_count',
       help: 'Count of Mirror Node HTTP attempts, including retries, by whether they opened a new socket or reused one',
