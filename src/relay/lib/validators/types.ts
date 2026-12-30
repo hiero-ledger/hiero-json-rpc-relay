@@ -161,7 +161,7 @@ export const TYPES = {
   },
   topicHash: {
     test: (param: unknown): boolean =>
-      new RegExp(Constants.BASE_HEX_REGEX + '{64}$').test(param as string) || param === null,
+      (typeof param === 'string' && new RegExp(Constants.BASE_HEX_REGEX + '{64}$').test(param)) || param === null,
     error: Constants.TOPIC_HASH_ERROR,
   },
   rewardPercentiles: {

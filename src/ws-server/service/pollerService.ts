@@ -212,13 +212,26 @@ export class PollerService {
 
     if (from <= to) {
       for (const poll of logsPolls) {
-        filterLogs(logs, poll.filters).forEach((log) => poll.callback(log));
+        this.sendLogs(poll, logs);
       }
+
       loop.lastBlock = to;
     }
 
     this.lagGauge.set(latest - loop.lastBlock);
     return loop.lastBlock < latest;
+  }
+
+  /**
+   * Sends a logs poll the logs that match its filters. An error is logged instead of thrown, so one poll
+   * cannot stop the others or keep the loop on the same blocks.
+   */
+  private sendLogs(poll: Poll, logs: MatchableLog[]): void {
+    try {
+      filterLogs(logs, poll.filters).forEach((log) => poll.callback(log));
+    } catch (error) {
+      this.logger.error(error, `${LOGGER_PREFIX} Failed to send logs for tag=%s`, poll.tag);
+    }
   }
 
   /**
