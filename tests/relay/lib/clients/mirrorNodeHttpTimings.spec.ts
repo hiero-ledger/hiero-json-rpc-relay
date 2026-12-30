@@ -330,4 +330,84 @@ describe('MirrorNodeClient HTTP phase metrics', function () {
       });
     });
   });
+
+  describe('slow call log', () => {
+    let lines: Record<string, unknown>[];
+    const warningLogger = pino({ level: 'warn' }, { write: (line: string): void => void lines.push(JSON.parse(line)) });
+    const slowLines = (): Record<string, unknown>[] => lines.filter((line) => line.msg === 'Slow mirror node call');
+    const newSlowClient = (registry: Registry): MirrorNodeClient =>
+      new MirrorNodeClient(baseUrl, warningLogger, registry, CacheClientFactory.create(logger, registry));
+
+    beforeEach(() => {
+      lines = [];
+    });
+
+    withOverriddenEnvsInMochaTest({ MIRROR_NODE_SLOW_CALL_THRESHOLD_MS: 40 }, () => {
+      it('logs a call slower than the threshold, with the upstream time of the histogram', async () => {
+        const registry = new Registry();
+        responseDelayMs = 80;
+
+        await newSlowClient(registry).get('network/fees', pathLabel, requestDetails);
+
+        const [line, ...rest] = slowLines();
+        expect(rest).to.be.empty;
+        expect(line).to.include({ level: 40, mnEndpoint: pathLabel, statusCode: 200 });
+        expect(line.durationMs).to.equal(Math.round((await upstream(registry)).sum));
+        expect(line.durationMs).to.be.at.least(75);
+        expect(line.responseBytes).to.equal(JSON.stringify({ fees: [{ gas: 1 }], timestamp: '1.2' }).length);
+        // contract call fields only apply to contracts/call
+        expect(line).to.not.have.any.keys('rpcMethod', 'to', 'selector', 'gas', 'block');
+      });
+
+      it('does not log a call within the threshold', async () => {
+        await newSlowClient(new Registry()).get('network/fees', pathLabel, requestDetails);
+
+        expect(slowLines()).to.be.empty;
+      });
+
+      it('logs a slow contracts/call by contract and function, without the caller or the arguments', async () => {
+        const registry = new Registry();
+        responseDelayMs = 80;
+        const from = '0x' + 'cd'.repeat(20);
+        const to = '0x' + '12'.repeat(20);
+        const args = 'ef'.repeat(32);
+
+        await newSlowClient(registry).postContractCall(
+          { from, to, data: `0xa9059cbb${args}`, gas: 50000, block: 'latest' },
+          requestDetails,
+        );
+
+        const [line] = slowLines();
+        expect(line).to.include({
+          mnEndpoint: 'contracts/call',
+          rpcMethod: 'eth_call',
+          to,
+          selector: '0xa9059cbb',
+          gas: 50000,
+          block: 'latest',
+        });
+        const serialized = JSON.stringify(line);
+        expect(serialized).to.not.include(from.slice(2));
+        expect(serialized).to.not.include(args);
+      });
+    });
+
+    // no retries, so the call is one attempt that times out (CI's test.env sets MIRROR_NODE_RETRIES=3)
+    withOverriddenEnvsInMochaTest(
+      { MIRROR_NODE_SLOW_CALL_THRESHOLD_MS: 40, MIRROR_NODE_TIMEOUT: 150, MIRROR_NODE_RETRIES: 0 },
+      () => {
+        it('logs a timed-out call once, with the status it was mapped to', async () => {
+          const registry = new Registry();
+          responseDelayMs = 400;
+
+          await expect(newSlowClient(registry).get('network/fees', pathLabel, requestDetails)).to.be.rejected;
+
+          const [line, ...rest] = slowLines();
+          expect(rest).to.be.empty;
+          expect(line.statusCode).to.be.a('number').and.not.equal(200);
+          expect(line.responseBytes).to.be.undefined;
+        });
+      },
+    );
+  });
 });

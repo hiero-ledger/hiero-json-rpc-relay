@@ -616,6 +616,11 @@ const _CONFIG = {
     required: false,
     defaultValue: 10,
   },
+  MIRROR_NODE_SLOW_CALL_THRESHOLD_MS: {
+    type: 'number',
+    required: false,
+    defaultValue: 2500,
+  },
   MIRROR_NODE_STARTUP_MAX_ATTEMPTS: {
     type: 'number',
     required: false,

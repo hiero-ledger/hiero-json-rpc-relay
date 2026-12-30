@@ -12,6 +12,8 @@ import proxyquire from 'proxyquire';
 import sinon from 'sinon';
 
 import { ConfigService } from '../../../src/config-service/services';
+import { GlobalConfig } from '../../../src/config-service/services/globalConfig';
+import { METRICS } from '../../../src/metrics';
 import { type JsonRpcError, MirrorNodeClientError, predefined } from '../../../src/relay';
 import { isChildContractRecord, isSyntheticContractRecord, MirrorNodeClient } from '../../../src/relay/lib/clients';
 import type { ICacheClient } from '../../../src/relay/lib/clients/cache/ICacheClient';
@@ -942,6 +944,91 @@ describe('MirrorNodeClient', async function () {
       expect(blocks.map((b) => b.number)).to.deep.equal([10, 11]);
       expect(cachedBlock10).to.be.null;
       expect(cachedBlock11).to.be.null;
+    });
+  });
+
+  describe('slow contracts/call log fields', () => {
+    const fieldsOf = (callData: unknown): Record<string, unknown> =>
+      MirrorNodeClient['contractCallLogFields'](callData as never);
+    const transferArgs = '000000000000000000000000' + 'ab'.repeat(20) + '0'.repeat(63) + '1';
+
+    it('keeps only the 4-byte selector of the calldata', () => {
+      const fields = fieldsOf({ data: `0xa9059cbb${transferArgs}`, to: '0x' + '12'.repeat(20), gas: 50000 });
+      expect(fields).to.deep.equal({
+        rpcMethod: 'eth_call',
+        to: '0x' + '12'.repeat(20),
+        selector: '0xa9059cbb',
+        gas: 50000,
+        block: undefined,
+      });
+      expect(JSON.stringify(fields)).to.not.include(transferArgs.slice(24));
+    });
+
+    it('reads the selector from calldata without a prefix or with an uppercase one', () => {
+      expect(fieldsOf({ data: `a9059cbb${transferArgs}` }).selector).to.equal('0xa9059cbb');
+      expect(fieldsOf({ data: `0Xa9059cbb${transferArgs}` }).selector).to.equal('0xa9059cbb');
+    });
+
+    it('gives no selector for calldata shorter than 4 bytes, missing or not a string', () => {
+      expect(fieldsOf({ data: '0x1234' }).selector).to.be.undefined;
+      expect(fieldsOf({}).selector).to.be.undefined;
+      expect(fieldsOf({ data: null }).selector).to.be.undefined;
+      expect(fieldsOf(undefined).selector).to.be.undefined;
+    });
+
+    it('uses a default threshold that is a bucket of the upstream duration histogram', () => {
+      // dashboards count slow calls from this bucket instead of a separate counter
+      expect(METRICS.mirrorNode.upstreamDuration.buckets).to.include(
+        GlobalConfig.ENTRIES.MIRROR_NODE_SLOW_CALL_THRESHOLD_MS.defaultValue,
+      );
+    });
+
+    it('never includes the caller', () => {
+      const fields = fieldsOf({ from: '0x' + 'cd'.repeat(20), data: '0xa9059cbb', estimate: true, block: 'latest' });
+      expect(fields).to.not.have.property('from');
+      expect(JSON.stringify(fields)).to.not.include('cd'.repeat(20));
+      expect(fields).to.include({ rpcMethod: 'eth_estimateGas', block: 'latest' });
+    });
+  });
+
+  describe('contracts/call gas limit histogram', () => {
+    // A dedicated registry, since every client built on the shared one replaces its metrics.
+    let metricsRegistry: Registry;
+    let client: MirrorNodeClient;
+
+    beforeEach(() => {
+      metricsRegistry = new Registry();
+      client = new MirrorNodeClient(ConfigService.get('MIRROR_NODE_URL'), logger, metricsRegistry, cacheService);
+      new MockAdapter(client.getMirrorNodeWeb3Instance()).onPost('contracts/call').reply(200, { result: '0x' });
+    });
+
+    const observations = async (): Promise<Record<string, { sum: number; count: number }>> => {
+      const { values } = await metricsRegistry.getSingleMetric('rpc_relay_eth_call_gas_limit')!.get();
+      const byMethod: Record<string, { sum: number; count: number }> = {};
+      for (const value of values as MetricValueWithName<string>[]) {
+        const method = value.labels.method as string;
+        byMethod[method] ??= { sum: 0, count: 0 };
+        if (value.metricName?.endsWith('_sum')) byMethod[method].sum += value.value;
+        if (value.metricName?.endsWith('_count')) byMethod[method].count += value.value;
+      }
+      return byMethod;
+    };
+
+    it('observes the requested gas limit by RPC method', async () => {
+      await client.postContractCall({ to: random20BytesAddress(), gas: 50000 }, requestDetails);
+      await client.postContractCall({ to: random20BytesAddress(), gas: '300000', estimate: true }, requestDetails);
+
+      expect(await observations()).to.deep.equal({
+        eth_call: { sum: 50000, count: 1 },
+        eth_estimateGas: { sum: 300000, count: 1 },
+      });
+    });
+
+    it('observes nothing when the call has no usable gas limit', async () => {
+      await client.postContractCall({ to: random20BytesAddress() }, requestDetails);
+      await client.postContractCall({ to: random20BytesAddress(), gas: 'abc' }, requestDetails);
+
+      expect(await observations()).to.deep.equal({});
     });
   });
 
