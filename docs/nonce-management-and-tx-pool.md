@@ -59,7 +59,7 @@ The pool is implemented behind a small interface so operators can choose a backe
   - Per-process `Map<string, Set<string>>` keyed by lowercase address.
   - Operations: add/remove a RLP-encoded transaction; get set size for count; clear all.
   - Duplicates are naturally prevented by `Set` semantics.
-  - Resets on process restart; state is not shared across multiple relay instances.
+  - Resets on process restart; state is not shared across multiple relay instances. While an instance has a pending transaction for a sender, its nonce for that sender does not include transactions sent through other instances. Use Redis when several instances serve the same senders.
 
 - Redis storage
   - Uses Redis `SET` per address with key prefix (e.g., `pending:<address>`).
@@ -77,8 +77,13 @@ Key design choices in the current implementation:
 
 #### eth_getTransactionCount
 
-- latest: return MN `ethereum_nonce`.
-- pending: if `ENABLE_TX_POOL` is true, return `MN_nonce + pending_count(address)`; otherwise, return `MN_nonce`.
+- latest: return the sender's confirmed count.
+- pending: if `ENABLE_TX_POOL` is true, return `confirmed_count + pending_count(address)`; otherwise, return `MN_nonce`.
+
+The confirmed count is the MN `ethereum_nonce`, unless both `ENABLE_TX_POOL` and `ENABLE_NONCE_ORDERING` are true and the pool has a count for the sender:
+
+- While the sender has pending transactions, the pool's count is used. It starts from the MN nonce and grows by one for each pool transaction seen confirmed.
+- Once nothing is pending, the higher of the pool's count and the MN nonce is used. The pool's count misses transactions sent through other relay instances, and the MN nonce may lag behind a transaction the relay already reported as mined.
 
 This lets users compute the next usable nonce even while MN has not yet reflected recent submissions.
 

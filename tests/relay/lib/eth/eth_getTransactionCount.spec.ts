@@ -333,7 +333,7 @@ describe('@ethGetTransactionCount eth_getTransactionCount spec', async function 
       restMock.resetHandlers();
     });
 
-    it('uses transactionPoolService counts when confirmedCount is available (no MN call needed)', async () => {
+    it('uses transactionPoolService counts while transactions are pending (no MN call needed)', async () => {
       const confirmed = 5;
       const pending = 3;
 

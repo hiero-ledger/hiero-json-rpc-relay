@@ -108,15 +108,40 @@ describe('RedisPendingTransactionStorage Test Suite', function () {
       expect(count).to.equal(null);
     });
 
-    it('returns the baseline set via addToList and does not overwrite on subsequent adds (SET NX)', async () => {
+    it('returns the baseline set via addToList and does not overwrite it while transactions are pending', async () => {
       await storage.addToListAndSetConfirmedCount(addr1, rlp1, 10);
       let count = await storage.getConfirmedCount(addr1);
       expect(count).to.equal(10);
 
-      // Attempt to set a different baseline; NX should prevent overwrite
+      // Attempt to set a different baseline while the first transaction is still pending
       await storage.addToListAndSetConfirmedCount(addr1, rlp2, 42);
       count = await storage.getConfirmedCount(addr1);
       expect(count).to.equal(10);
+    });
+
+    it('raises the baseline when nothing is pending', async () => {
+      await storage.addToListAndSetConfirmedCount(addr1, rlp1, 3);
+      await storage.removeFromList(addr1, rlp1);
+      await storage.addToListAndSetConfirmedCount(addr1, rlp2, 9);
+
+      expect(await storage.getConfirmedCount(addr1)).to.equal(9);
+    });
+
+    it('does not lower the baseline when given a count read before the last confirmation', async () => {
+      await storage.addToListAndSetConfirmedCount(addr1, rlp1, 3);
+      await storage.removeFromListAndIncrementConfirmedCount(addr1, rlp1);
+      await storage.addToListAndSetConfirmedCount(addr1, rlp2, 3);
+
+      expect(await storage.getConfirmedCount(addr1)).to.equal(4);
+    });
+
+    it('refreshes the baseline TTL on every add', async () => {
+      await storage.addToListAndSetConfirmedCount(addr1, rlp1, 3);
+      await redisClient.expire('txpool:pending:confirmed' + addr1, 1);
+
+      await storage.addToListAndSetConfirmedCount(addr1, rlp2, 3);
+
+      expect(await redisClient.ttl('txpool:pending:confirmed' + addr1)).to.equal(storage.confirmedCountTtl);
     });
 
     it('increments baseline on confirmed removal', async () => {

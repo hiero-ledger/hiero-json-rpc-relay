@@ -237,6 +237,31 @@ describe('LocalPendingTransactionStorage Test Suite', function () {
     });
   });
 
+  describe('confirmed count baseline', () => {
+    it('should keep the stored count while the address has pending transactions', async () => {
+      await storage.addToListAndSetConfirmedCount(testAddress1, testRlp1, 3);
+      await storage.addToListAndSetConfirmedCount(testAddress1, testRlp2, 9);
+
+      expect(await storage.getConfirmedCount(testAddress1)).to.equal(3);
+    });
+
+    it('should raise the stored count when nothing is pending', async () => {
+      await storage.addToListAndSetConfirmedCount(testAddress1, testRlp1, 3);
+      await storage.removeFromList(testAddress1, testRlp1);
+      await storage.addToListAndSetConfirmedCount(testAddress1, testRlp2, 9);
+
+      expect(await storage.getConfirmedCount(testAddress1)).to.equal(9);
+    });
+
+    it('should not lower the stored count when given one read before the last confirmation', async () => {
+      await storage.addToListAndSetConfirmedCount(testAddress1, testRlp1, 3);
+      await storage.removeFromListAndIncrementConfirmedCount(testAddress1, testRlp1);
+      await storage.addToListAndSetConfirmedCount(testAddress1, testRlp2, 3);
+
+      expect(await storage.getConfirmedCount(testAddress1)).to.equal(4);
+    });
+  });
+
   describe('removeFromListAndIncrementConfirmedCount idempotency', () => {
     it('should report whether the transaction was actually removed', async () => {
       await storage.addToListAndSetConfirmedCount(testAddress1, testRlp1, 3);
