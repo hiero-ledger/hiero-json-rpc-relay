@@ -160,6 +160,8 @@ config:
   # HEDERA_SPECIFIC_REVERT_STATUSES:
 
   # ========== REDIS CONFIGURATION ==========
+  # Recommended when running more than one replica: without Redis each replica tracks nonces on its own.
+  # See "Running several relay instances" in docs/nonce-management-and-tx-pool.md for the side effects.
   REDIS_ENABLED: false
   # REDIS_URL:
   # REDIS_RECONNECT_DELAY_MS:

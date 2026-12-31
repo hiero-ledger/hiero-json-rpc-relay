@@ -51,6 +51,26 @@ Caching notes for `eth_getTransactionCount`:
 
 ---
 
+### Running several relay instances
+
+Use Redis when several relay instances serve the same users. It is not required, but without it each instance keeps its own pool and its own [nonce ordering lock](nonce-ordering-with-locks.md), and only knows the transactions it received itself.
+
+Possible side effects without Redis:
+
+- `eth_getTransactionCount` can return different values depending on which instance answers, for `latest` as well as `pending`. A transaction signed with a nonce that is too low fails with `Nonce too low` or `WRONG_NONCE`.
+- Transactions a sender submits in a burst can reach the network out of order and fail with `WRONG_NONCE`.
+- The `txpool_*` methods and the `newPendingTransactions` subscription only cover the transactions of the instance that answers.
+
+HTTP and WebSocket relays that run as separate processes count as separate instances.
+
+If Redis is not an option, either run a single instance or consider `ENABLE_TX_POOL=false`. All instances then read nonces from MN, so they agree with each other, but:
+
+- `pending` equals `latest`, and both can lag behind recent submissions. Clients that send bursts have to track nonces themselves.
+- The `txpool_*` methods and the `newPendingTransactions` subscription are not available.
+- Bursts can still arrive out of order.
+
+---
+
 ### Storage backends
 
 The pool is implemented behind a small interface so operators can choose a backend.
