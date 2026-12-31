@@ -388,6 +388,9 @@ export class MirrorNodeClient {
   private inFlight = 0;
   private inFlightPeak = 0;
 
+  /** The most sockets each axios client had open at once since the last scrape. */
+  private readonly openSocketsPeak = new Map<AxiosInstance, number>();
+
   /** Requests and new sockets started in the current event-loop iteration, observed at its end. */
   private readonly tickBurst = { requests: 0, new_sockets: 0 };
   private tickBurstFlushScheduled = false;
@@ -462,9 +465,6 @@ export class MirrorNodeClient {
       betterLookupInstall(httpAgent as Parameters<typeof betterLookupInstall>[0]);
       betterLookupInstall(httpsAgent as Parameters<typeof betterLookupInstall>[0]);
     }
-    const onNewSocket = (): void => this.countInThisTick('new_sockets');
-    timeRequestsOf(httpAgent, onNewSocket);
-    timeRequestsOf(httpsAgent, onNewSocket);
 
     const axiosClient: AxiosInstance = Axios.create({
       baseURL: baseUrl,
@@ -478,6 +478,13 @@ export class MirrorNodeClient {
       httpAgent: httpAgent,
       httpsAgent: httpsAgent,
     });
+
+    const onNewSocket = (): void => {
+      this.countInThisTick('new_sockets');
+      this.updateOpenSocketsPeak(axiosClient);
+    };
+    timeRequestsOf(httpAgent, onNewSocket);
+    timeRequestsOf(httpsAgent, onNewSocket);
 
     // Authorization header
     if (ConfigService.get('MIRROR_NODE_AUTH_HEADER')) {
@@ -626,6 +633,15 @@ export class MirrorNodeClient {
           this.labels(client, 'active').set(state.active);
           this.labels(client, 'free').set(state.free);
           this.labels(client, 'queued').set(state.queued);
+        }
+      },
+    });
+    const openSocketsPeakGauge: Gauge = metricsFactory.gauge(METRICS.mirrorNode.openSocketsPeak, {
+      collect: (): void => {
+        for (const [client, axiosClient] of Object.entries(clients)) {
+          const open = this.updateOpenSocketsPeak(axiosClient);
+          openSocketsPeakGauge.labels(client).set(this.openSocketsPeak.get(axiosClient)!);
+          this.openSocketsPeak.set(axiosClient, open);
         }
       },
     });
@@ -1105,6 +1121,20 @@ export class MirrorNodeClient {
       }
     }
     return counts;
+  }
+
+  /**
+   * Raises the open sockets peak of an axios client to the sockets it has open now. The number of open sockets only
+   * grows when a new one opens, so calling this for each new socket finds every peak.
+   *
+   * @param client - A Mirror Node axios client.
+   * @returns The sockets the client has open now, active and free.
+   */
+  private updateOpenSocketsPeak(client: AxiosInstance): number {
+    const { active, free } = MirrorNodeClient.agentSocketCounts(client);
+    const open = active + free;
+    this.openSocketsPeak.set(client, Math.max(this.openSocketsPeak.get(client) ?? 0, open));
+    return open;
   }
 
   /**
