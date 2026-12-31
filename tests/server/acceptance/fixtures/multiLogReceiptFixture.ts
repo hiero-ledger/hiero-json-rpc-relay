@@ -16,6 +16,7 @@ import {
 } from '@hiero-ledger/sdk';
 
 import type MirrorClient from '../../clients/mirrorClient';
+import { Utils } from '../../helpers/utils';
 
 /**
  * Test fixture responsible for creating a Hedera block containing
@@ -98,21 +99,24 @@ export class MultiLogReceiptFixture {
   /**
    * Fetches the Hedera block that should contain the newly created transaction.
    *
-   * The method retries several times because the mirror node may not yet have
-   * ingested the block immediately after transaction execution.
+   * The mirror node ingests blocks asynchronously, and on the block-node variant it can lag the
+   * consensus node by more than a few seconds, so this polls with `Utils.waitUntil`'s default
+   * 30s budget instead of a few fixed 1s retries.
    *
    * @param timestamp - Transaction consensus timestamp
-   * @param maxRetries - Maximum number of retry attempts
    * @returns Hedera block number
    */
-  private async fetchBlockNumberWithRetries(timestamp: string, maxRetries = 3): Promise<number> {
-    let attempt = 0;
-    while (attempt++ < maxRetries) {
-      const blockData = await this.mirrorNode.get(`/blocks?timestamp=gte:${timestamp}&limit=1&order=asc`);
-      if (blockData.blocks.length) return blockData.blocks[0].number;
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-    }
-    throw new Error('Failed to fetch block ID');
+  private async fetchBlockNumberWithRetries(timestamp: string): Promise<number> {
+    let blockNumber: number | undefined;
+    await Utils.waitUntil(
+      async () => {
+        const blockData = await this.mirrorNode.get(`/blocks?timestamp=gte:${timestamp}&limit=1&order=asc`);
+        blockNumber = blockData.blocks[0]?.number;
+        return blockNumber !== undefined;
+      },
+      { description: `the mirror node to ingest the block containing consensus timestamp ${timestamp}` },
+    );
+    return blockNumber!;
   }
 
   /**
