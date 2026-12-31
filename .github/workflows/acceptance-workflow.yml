@@ -42,6 +42,11 @@ on:
         required: false
         default: false
         type: boolean
+      run:
+        description: 'Set to false to skip the job. It then reports as skipped, which satisfies a required check, instead of never appearing.'
+        required: false
+        default: true
+        type: boolean
     secrets:
       operator_key:
         description: 'The ED25519, ECDSA, or DER encoded private key of the operator'
@@ -52,6 +57,7 @@ permissions:
 
 jobs:
   acceptance-workflow:
+    if: ${{ inputs.run }}
     runs-on: hiero-smart-contracts-linux-large
     timeout-minutes: 50
     permissions:

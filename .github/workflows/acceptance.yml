@@ -16,8 +16,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  select:
+    name: Select
+    runs-on: hiero-smart-contracts-linux-medium
+    timeout-minutes: 5
+    outputs:
+      acceptance: ${{ steps.select.outputs.acceptance }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          sparse-checkout: .github/scripts
+
+      - name: Select jobs
+        id: select
+        # An empty or failed diff makes the script run everything. Skipping needs an explicit `false`.
+        run: git diff --name-only --no-renames HEAD^1 HEAD | .github/scripts/select-jobs.sh >> "${GITHUB_OUTPUT}"
+
   acceptance_tests:
     name: ${{ matrix.test.name }}
+    needs: [select]
+    # The job itself always runs, so the matrix expands and each required `<name> / acceptance-workflow` check
+    # is reported. When skipping, the called workflow's job is skipped (see `run`), which satisfies the check.
+    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       max-parallel: 6
@@ -66,11 +93,14 @@ jobs:
       test_rate_limits: ${{ matrix.test.test_rate_limits || false }}
       on_valid_json_rpc_http_response_status_code: ${{ matrix.test.on_valid_json_rpc_http_response_status_code || 400 }}
       block_node: true
+      # Skip only when `select` succeeded and said `false`: if `select` itself fails, run the tests.
+      run: ${{ !(needs.select.result == 'success' && needs.select.outputs.acceptance == 'false') }}
 
   publish_results:
     name: Publish Results
-    if: ${{ github.actor != 'dependabot[bot]' && !cancelled() }}
-    needs: [acceptance_tests]
+    # With the tests skipped there are no reports to download.
+    if: ${{ github.actor != 'dependabot[bot]' && !cancelled() && !(needs.select.result == 'success' && needs.select.outputs.acceptance == 'false') }}
+    needs: [select, acceptance_tests]
     runs-on: hiero-smart-contracts-linux-medium
     steps:
       - name: Harden Runner

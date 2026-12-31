@@ -25,7 +25,33 @@ permissions:
   contents: read
 
 jobs:
+  select:
+    name: Select
+    runs-on: hiero-smart-contracts-linux-medium
+    timeout-minutes: 5
+    outputs:
+      conformity: ${{ steps.select.outputs.conformity }}
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          sparse-checkout: .github/scripts
+
+      - name: Select jobs
+        id: select
+        # An empty or failed diff makes the script run everything. Skipping needs an explicit `false`.
+        run: git diff --name-only --no-renames HEAD^1 HEAD | .github/scripts/select-jobs.sh >> "${GITHUB_OUTPUT}"
+
   build-and-test:
+    needs: [select]
+    # Skip only when `select` succeeded and said `false`: if `select` itself fails, run the tests.
+    if: ${{ !cancelled() && !(needs.select.result == 'success' && needs.select.outputs.conformity == 'false') }}
     runs-on: hiero-smart-contracts-linux-medium
 
     steps:
