@@ -46,9 +46,6 @@ jobs:
         with:
           egress-policy: audit
 
-      - name: Install build tools
-        run: sudo apt-get update && sudo apt-get install -y make gcc g++
-
       - name: Setup node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
