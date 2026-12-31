@@ -84,8 +84,8 @@ export interface PendingTransactionStorage {
    * Adds a pending transaction for the given address.
    * Implementations must atomically index the transaction (per-address + global) and persist its payload.
    *
-   * Additionally, stores the information what was the initial number of confirmed transactions for the address
-   * when creating this local pending pool.
+   * Additionally, stores the number of confirmed transactions for the address. A count that is already stored is
+   * raised to the given one if the address has no pending transactions, and kept otherwise. It is never lowered.
    *
    * @param addr - The account address.
    * @param rlpHex - The RLP-encoded transaction as a hex string.

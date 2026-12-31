@@ -49,16 +49,20 @@ export class LocalPendingTransactionStorage implements PendingTransactionStorage
    * Adds a pending transaction entry for the given address.
    * Atomically indexes the transaction (per-address + global) and persists its payload.
    *
+   * The confirmed count is raised to the given one only when the address has no other pending transactions. During a
+   * burst the stored count is kept, as it is the one incremented when the pending transactions get confirmed. It is
+   * never lowered: the given count may have been read just before the last pending transaction was confirmed.
+   *
    * @param addr - The account address
    * @param rlpHex - The RLP-encoded transaction as a hex string
    * @param confirmedCount - The number of confirmed transactions for this address
    */
   async addToListAndSetConfirmedCount(addr: string, rlpHex: string, confirmedCount: number): Promise<void> {
-    // Initialize the set if it doesn't exist
+    // Empty sets are deleted on removal, so a missing set means that nothing is pending for the address
     if (!this.pendingTransactions.has(addr)) {
       this.pendingTransactions.set(addr, new Set());
+      this.confirmedCount.set(addr, Math.max(this.confirmedCount.get(addr) ?? 0, confirmedCount));
     }
-    if (!this.confirmedCount.has(addr)) this.confirmedCount.set(addr, confirmedCount);
 
     const addressTransactions = this.pendingTransactions.get(addr)!;
     addressTransactions.add(rlpHex);

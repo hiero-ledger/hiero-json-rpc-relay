@@ -96,6 +96,12 @@ describe('pending pool confirmation from eth_getTransactionReceipt and eth_getTr
     restMock.onGet(`contracts/results/${tx.hash}`).reply(200, JSON.stringify(contractResultFor(tx, overrides)));
   };
 
+  const mockAccountNonce = (nonce: number): void => {
+    restMock
+      .onGet(`accounts/${sender}?transactions=false`)
+      .reply(200, JSON.stringify({ account: '0.0.1234', evm_address: sender, ethereum_nonce: nonce }));
+  };
+
   const mockNoSyntheticLogs = (hash: string): void => {
     restMock
       .onGet(`contracts/results/logs?transaction.hash=${hash}&limit=100&order=asc`)
@@ -131,6 +137,8 @@ describe('pending pool confirmation from eth_getTransactionReceipt and eth_getTr
     sandbox.stub(ethImpl['common'], 'resolveEvmAddress').callsFake(async (address) => address);
     sandbox.stub(ethImpl['common'], 'isContractDeployment').resolves(false);
     sandbox.stub(ethImpl['common'], 'getCurrentGasPriceForBlock').resolves('0xad78ebc5ac620000');
+    // the account nonce lags behind: it does not include the transactions confirmed in the tests
+    mockAccountNonce(confirmedBaseline);
   });
 
   afterEach(async () => {
@@ -269,8 +277,81 @@ describe('pending pool confirmation from eth_getTransactionReceipt and eth_getTr
     });
   };
 
+  // https://github.com/hiero-ledger/hiero-json-rpc-relay/issues/6145
+  const staleNonceTests = (): void => {
+    const expectNonce = async (nonce: number): Promise<void> => {
+      await expectLatestNonce(nonce);
+      expect(await ethImpl.getTransactionCount(sender, 'pending', requestDetails)).to.equal(`0x${nonce.toString(16)}`);
+    };
+
+    it('should follow the Mirror Node nonce when other transactions went through another relay instance', async () => {
+      await poolService.saveTransaction(sender, parsedTx, confirmedBaseline);
+      mockContractResult(parsedTx);
+      await poll(parsedTx);
+      await expectPool(0, confirmedBaseline + 1);
+
+      mockAccountNonce(confirmedBaseline + 5);
+
+      await expectNonce(confirmedBaseline + 5);
+    });
+
+    it('should recover when the Mirror Node reflects a transaction only after polling gave up', async () => {
+      await poolService.saveTransaction(sender, parsedTx, confirmedBaseline);
+      restMock.onGet(`contracts/results/${parsedTx.hash}?hbar=false`).reply(404);
+      await poll(parsedTx);
+      await expectPool(0, confirmedBaseline);
+
+      mockAccountNonce(confirmedBaseline + 1);
+
+      await expectNonce(confirmedBaseline + 1);
+    });
+
+    it('should recover when the count was first read from a lagging Mirror Node and the transaction was rejected', async () => {
+      // e.g. after a restart: the previous process sent this nonce already, so it is rejected with WRONG_NONCE
+      await poolService.saveTransaction(sender, parsedTx, confirmedBaseline);
+      await poolService.removeTransaction(sender, parsedTx.serialized);
+
+      mockAccountNonce(confirmedBaseline + 1);
+
+      await expectNonce(confirmedBaseline + 1);
+    });
+
+    it('should count the next transaction from the recovered nonce', async () => {
+      await poolService.saveTransaction(sender, parsedTx, confirmedBaseline);
+      await poolService.removeTransaction(sender, parsedTx.serialized);
+      mockAccountNonce(confirmedBaseline + 1);
+
+      const { confirmedCount } = await accountService.getTransactionCounts(sender, requestDetails);
+      await poolService.saveTransaction(sender, otherParsedTx, confirmedCount);
+
+      await expectPool(1, confirmedBaseline + 1);
+      mockContractResult(otherParsedTx);
+      await poll(otherParsedTx);
+      await expectNonce(confirmedBaseline + 2);
+    });
+
+    it('should not go back to a lagging Mirror Node nonce after a confirmation', async () => {
+      await poolService.saveTransaction(sender, parsedTx, confirmedBaseline);
+      mockContractResult(parsedTx);
+
+      await poll(parsedTx);
+
+      await expectNonce(confirmedBaseline + 1);
+    });
+
+    it('should not count a pending transaction twice when the Mirror Node nonce already includes it', async () => {
+      await poolService.saveTransaction(sender, parsedTx, confirmedBaseline);
+      mockAccountNonce(confirmedBaseline + 1);
+
+      expect(await ethImpl.getTransactionCount(sender, 'pending', requestDetails)).to.equal(
+        `0x${(confirmedBaseline + 1).toString(16)}`,
+      );
+    });
+  };
+
   describe('with local storage', () => {
     idempotencyTests();
+    staleNonceTests();
 
     describe('eth_getTransactionReceipt', () => {
       it('should not touch the pool for a receipt of a transaction that is not in the pool', async () => {
@@ -456,5 +537,6 @@ describe('pending pool confirmation from eth_getTransactionReceipt and eth_getTr
     });
 
     idempotencyTests();
+    staleNonceTests();
   });
 });

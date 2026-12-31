@@ -326,19 +326,30 @@ export class AccountService implements IAccountService {
   /**
    * Get transaction counts associated with an account.
    *
+   * While the sender has pending transactions, the pool's own confirmed count is used: it is consistent with the
+   * pending count, whereas the Mirror Node nonce may already include a transaction that is still in the pool.
+   *
+   * Once nothing is pending, that count is only a lower bound. It misses every transaction this pool did not see
+   * confirmed (sent through another relay instance, or reflected by the Mirror Node after polling gave up), so the
+   * higher of it and the Mirror Node nonce is used. The Mirror Node alone is not enough either: its account nonce
+   * may lag behind a transaction the relay already reported as mined.
+   *
    * @param {string} address The account address
    * @param {RequestDetails} requestDetails The request details for logging and tracking
    */
   public async getTransactionCounts(address: string, requestDetails: RequestDetails): Promise<IPendingPoolStatusInfo> {
-    const [confirmedCount, pendingCount] = await Promise.all([
+    const [poolConfirmedCount, pendingCount] = await Promise.all([
       this.transactionPoolService.getConfirmedCount(address),
       this.transactionPoolService.getPendingCount(address),
     ]);
-    if (confirmedCount != null) return { pendingCount, confirmedCount, mirrorNodeArtifact: null };
+    if (poolConfirmedCount != null && pendingCount > 0) {
+      return { pendingCount, confirmedCount: poolConfirmedCount, mirrorNodeArtifact: null };
+    }
+
     const accountData = await this.mirrorNodeClient.getAccount(address, requestDetails);
-    const toResult = (confirmedCount: number): IPendingPoolStatusInfo => ({
+    const toResult = (mirrorNodeCount: number): IPendingPoolStatusInfo => ({
       pendingCount,
-      confirmedCount,
+      confirmedCount: Math.max(mirrorNodeCount, poolConfirmedCount ?? 0),
       mirrorNodeArtifact: accountData,
     });
 

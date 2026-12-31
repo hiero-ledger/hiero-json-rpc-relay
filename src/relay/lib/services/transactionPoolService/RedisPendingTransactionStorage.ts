@@ -103,6 +103,26 @@ export class RedisPendingTransactionStorage implements PendingTransactionStorage
   `;
 
   /**
+   * Lua script that stores the confirmed count of an address a transaction is about to be added for.
+   *
+   * - `KEYS[1]`: the per-address pending set.
+   * - `KEYS[2]`: the per-address confirmed count.
+   * - `ARGV[1]`: the confirmed count.
+   * - `ARGV[2]`: the TTL (in seconds) to refresh on the confirmed count.
+   *
+   * A stored count is raised to the given one only when the address has no pending transactions. During a burst it
+   * is kept, as it is the one incremented when the pending transactions get confirmed. It is never lowered: the
+   * given count may have been read just before the last pending transaction was confirmed.
+   */
+  private static readonly SET_CONFIRMED_SCRIPT = `
+    local stored = tonumber(redis.call('GET', KEYS[2]))
+    if not stored or (redis.call('SCARD', KEYS[1]) == 0 and stored < tonumber(ARGV[1])) then
+      redis.call('SET', KEYS[2], ARGV[1])
+    end
+    redis.call('EXPIRE', KEYS[2], ARGV[2])
+  `;
+
+  /**
    * Creates a new Redis-backed pending transaction storage.
    *
    * @param redisClient - A connected {@link RedisClientType} instance.
@@ -126,7 +146,7 @@ export class RedisPendingTransactionStorage implements PendingTransactionStorage
   /**
    * Adds a pending transaction for the given address.
    * Atomically indexes the transaction (per-address + global) using MULTI/EXEC.
-   * It also stores the confirmed count for the address.
+   * It also stores the confirmed count for the address, see {@link SET_CONFIRMED_SCRIPT}.
    *
    * @param address - Account address whose pending list will be appended to.
    * @param rlpHex - The RLP-encoded transaction as a hex string.
@@ -140,16 +160,18 @@ export class RedisPendingTransactionStorage implements PendingTransactionStorage
 
     await this.redisClient
       .multi()
+      // must run before the transaction is added, as it checks whether anything else is pending
+      .eval(RedisPendingTransactionStorage.SET_CONFIRMED_SCRIPT, {
+        keys: [addressKey, confirmedCountKey],
+        arguments: [String(confirmedCount), String(this.confirmedCountTtl)],
+      })
+
       .sAdd(addressKey, rlpHex)
       .expire(addressKey, storageTtl)
       .sAdd(this.globalPendingTxsKey, rlpHex)
       .expire(this.globalPendingTxsKey, storageTtl)
       .zAdd(this.activeAddressesKey, { score: now + storageTtl * 1000, value: address })
       .zRemRangeByScore(this.activeAddressesKey, '-inf', now)
-
-      .set(confirmedCountKey, confirmedCount, { NX: true }) // set only if not exists
-      .expire(confirmedCountKey, this.confirmedCountTtl) // but always refresh ttl
-
       .exec();
   }
 
