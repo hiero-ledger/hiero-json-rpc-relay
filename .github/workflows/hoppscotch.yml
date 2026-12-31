@@ -54,8 +54,8 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install packages
-        run: npm ci
+      - name: Install node modules
+        uses: ./.github/actions/install-node-modules
 
       - name: Create .env file
         run: cp ./tests/server/localAcceptance.env .env

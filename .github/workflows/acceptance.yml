@@ -39,12 +39,35 @@ jobs:
         # An empty or failed diff makes the script run everything. Skipping needs an explicit `false`.
         run: git diff --name-only --no-renames HEAD^1 HEAD | .github/scripts/select-jobs.sh >> "${GITHUB_OUTPUT}"
 
+  install:
+    name: Install dependencies
+    needs: [select]
+    # Skip only when `select` succeeded and said `false`: if `select` itself fails, run the tests.
+    if: ${{ !cancelled() && !(needs.select.result == 'success' && needs.select.outputs.acceptance == 'false') }}
+    runs-on: hiero-smart-contracts-linux-medium
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install node modules
+        uses: ./.github/actions/install-node-modules
+
   acceptance_tests:
     name: ${{ matrix.test.name }}
-    needs: [select]
+    needs: [select, install]
     # The job itself always runs, so the matrix expands and each required `<name> / acceptance-workflow` check
     # is reported. When skipping, the called workflow's job is skipped (see `run`), which satisfies the check.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.install.result != 'failure' }}
     strategy:
       fail-fast: false
       max-parallel: 6
