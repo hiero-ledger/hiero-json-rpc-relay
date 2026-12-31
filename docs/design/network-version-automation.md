@@ -45,6 +45,7 @@ This strips comment and blank lines and appends the `KEY=value` lines to `$GITHU
 
 The workflows that deploy the network and load this file:
 
+- `acceptance.yml`
 - `acceptance-workflow.yml`
 - `conformity-workflow.yml`
 - `hoppscotch.yml`

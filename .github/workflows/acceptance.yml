@@ -1,5 +1,10 @@
 name: Acceptance Tests
 
+# Runs the acceptance suites as 6 shards, each on its own Solo network shared by several suites.
+# The shards are planned by .github/scripts/plan-acceptance-shards.js from .github/acceptance-suites.json.
+# The "Acceptance Gate" job is the single check that branch protection requires. It also passes when `select`
+# decided that no changed file can affect the acceptance tests.
+
 on:
   pull_request:
     branches: [main, release/**]
@@ -62,68 +67,149 @@ jobs:
       - name: Install node modules
         uses: ./.github/actions/install-node-modules
 
-  acceptance_tests:
-    name: ${{ matrix.test.name }}
-    needs: [select, install]
-    # The job itself always runs, so the matrix expands and each required `<name> / acceptance-workflow` check
-    # is reported. When skipping, the called workflow's job is skipped (see `run`), which satisfies the check.
-    if: ${{ !cancelled() && needs.install.result != 'failure' }}
+  acceptance_shard:
+    name: Acceptance Shard ${{ matrix.shard }}
+    needs: [install]
+    # `install` is skipped together with the tests, and a failed `install` must not start the shards.
+    if: ${{ !cancelled() && needs.install.result == 'success' }}
+    runs-on: hiero-smart-contracts-linux-large
+    timeout-minutes: 60
     strategy:
       fail-fast: false
-      max-parallel: 6
       matrix:
-        test:
-          - { name: 'API Batch 1', testfilter: 'api_batch1' }
-          - { name: 'API Batch 2', testfilter: 'api_batch2' }
-          - { name: 'API Batch 3', testfilter: 'api_batch3' }
-          - { name: 'Debug API', testfilter: 'debug' }
-          - { name: 'ERC20', testfilter: 'erc20' }
-          - { name: 'Rate Limiter', testfilter: 'ratelimiter', test_ws_server: true, test_rate_limits: true }
-          - { name: 'SendRawTransaction Extension', testfilter: 'send_raw_transaction_extension' }
-          - { name: 'HBar Limiter Batch 1', testfilter: 'hbarlimiter_batch1' }
-          - { name: 'HBar Limiter Batch 2', testfilter: 'hbarlimiter_batch2' }
-          - { name: 'HBar Limiter Batch 3', testfilter: 'hbarlimiter_batch3' }
-          - { name: 'Token Create', testfilter: 'tokencreate' }
-          - { name: 'Token Management', testfilter: 'tokenmanagement' }
-          - { name: 'Precompile', testfilter: 'htsprecompilev1' }
-          - { name: 'Precompile Calls', testfilter: 'precompile-calls' }
-          - { name: 'Websocket Batch 1', testfilter: 'ws_batch1', test_ws_server: true }
-          - { name: 'Websocket Batch 2', testfilter: 'ws_batch2', test_ws_server: true }
-          - { name: 'Websocket Batch 3', testfilter: 'ws_batch3', test_ws_server: true }
-          - { name: 'Sub Tinybar Monetary Precision', testfilter: 'sub_tinybar_monetary_precision' }
-          - { name: 'Cache Service', testfilter: 'cache-service' }
-          - { name: 'Protocol Account Service', testfilter: 'protocol-account-service', test_ws_server: true }
-          - { name: 'Protocol Block Service', testfilter: 'protocol-block-service', test_ws_server: true }
-          - { name: 'Protocol Common Service', testfilter: 'protocol-common-service', test_ws_server: true }
-          - { name: 'Protocol Contract Service', testfilter: 'protocol-contract-service', test_ws_server: true }
-          - { name: 'Protocol Transaction Service', testfilter: 'protocol-transaction-service', test_ws_server: true }
-          - { name: 'Protocol Fee Service', testfilter: 'protocol-fee-service', test_ws_server: true }
-          - {
-              name: 'Protocol Eth Plain',
-              testfilter: 'protocol-eth-plain',
-              test_ws_server: true,
-              test_rate_limits: true,
-            }
-          - { name: 'Server Config', testfilter: 'serverconfig' }
-          - { name: 'Semantics and varying response status', testfilter: 'json_rpc_compliance' }
-          - name: "Semantics and default OK response status"
-            testfilter: "json_rpc_compliance"
-            on_valid_json_rpc_http_response_status_code: 200
-    uses: ./.github/workflows/acceptance-workflow.yml
-    with:
-      testfilter: ${{ matrix.test.testfilter }}
-      test_ws_server: ${{ matrix.test.test_ws_server || false }}
-      test_rate_limits: ${{ matrix.test.test_rate_limits || false }}
-      on_valid_json_rpc_http_response_status_code: ${{ matrix.test.on_valid_json_rpc_http_response_status_code || 400 }}
-      block_node: true
-      # Skip only when `select` succeeded and said `false`: if `select` itself fails, run the tests.
-      run: ${{ !(needs.select.result == 'success' && needs.select.outputs.acceptance == 'false') }}
+        shard: [1, 2, 3, 4, 5, 6]
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install node modules
+        uses: ./.github/actions/install-node-modules
+
+      - name: Create .env file
+        run: cp ./tests/server/localAcceptance.env .env
+
+      - name: Build Typescript
+        run: npm run build
+
+      - name: Load pinned versions
+        run: grep -vE '^[[:space:]]*(#|$)' .github/network-versions.env >> "${GITHUB_ENV}"
+
+      - name: Generate falcon-values config file
+        run: |
+          cat > .github/falcon.yml <<EOF
+          network:
+            --consensus-node-version: "${{ env.NETWORK_TAG }}"
+            --node-aliases: "node1"
+          setup:
+            --consensus-node-version: "${{ env.NETWORK_TAG }}"
+            --node-aliases: "node1"
+          consensusNode:
+            --node-aliases: "node1"
+          mirrorNode:
+            --enable-ingress: true
+            --pinger: true
+            --mirror-node-version: "${{ env.MIRROR_NODE_TAG }}"
+            --values-file: .github/mirror-node-values.yaml
+          blockNode:
+            --block-node-version: "${{ env.BLOCK_NODE_TAG }}"
+          EOF
+
+      - name: Setup Kind
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+          node_image: kindest/node:v1.32.5@sha256:e3b2327e3a5ab8c76f5ece68936e4cafaa82edf58486b769727ab0b3b97a5b0d
+          version: v0.29.0
+          kubectl_version: v1.32.5
+          verbosity: 3
+          wait: 120s
+
+      - name: Start the solo node
+        env:
+          MIRROR_NODE_PORT: 5551
+          GRPC_LOCAL_PORT: 50211
+          MIRROR_NODE_VERSION: ${{ env.MIRROR_NODE_TAG }}
+          BLOCK_NODE_VERSION: ${{ env.BLOCK_NODE_TAG }}
+          ONE_SHOT_WITH_BLOCK_NODE: true
+        run: |
+          npx @hiero-ledger/solo@${{ env.SOLO_VERSION }} one-shot falcon deploy \
+            --values-file .github/falcon.yml \
+            --external-address 0.0.0.0 \
+            --dev \
+            --deploy-explorer=false \
+            --deploy-relay=false
+        timeout-minutes: 15
+
+      - name: Start Redis
+        run: docker run -d --name redis -p 6379:6379 redis:7-alpine
+
+      - name: Run acceptance shard
+        id: shard
+        run: .github/scripts/run-acceptance-shard.sh ${{ matrix.shard }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_PR_NUMBER: ${{ github.event.number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+
+      - name: Capture mirror node logs
+        if: failure()
+        run: |
+          NS="$(kubectl get ns -o name | sed 's|^namespace/||' | grep 'hiero' | head -n1)"
+          mkdir -p mirror-node-logs
+          kubectl get pods -n "${NS}" -o wide > mirror-node-logs/pods.txt 2>&1 || true
+          for pod in $(kubectl get pods -n "${NS}" --no-headers -o custom-columns=:metadata.name | grep -E 'mirror|web3'); do
+            kubectl logs -n "${NS}" "${pod}" --all-containers --tail=5000 > "mirror-node-logs/${pod}.log" 2>&1 || true
+            kubectl describe pod -n "${NS}" "${pod}" > "mirror-node-logs/${pod}.describe.txt" 2>&1 || true
+          done
+
+      - name: Upload mirror node logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mirror-node-logs-shard-${{ matrix.shard }}
+          path: mirror-node-logs/
+          if-no-files-found: warn
+
+      - name: Upload Heap Snapshots
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Heap Snapshots (shard ${{ matrix.shard }})
+          path: '**/*.heapsnapshot'
+          if-no-files-found: ignore
+
+      - name: Upload Test Results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Test Results (shard ${{ matrix.shard }})
+          path: test-*.xml
+
+      - name: Publish Test Report
+        uses: step-security/publish-unit-test-result-action@8cf946dca1a299ebf36dff640273fda13717050a # v2.24.0
+        if: ${{ github.actor != 'dependabot[bot]' && !cancelled() }}
+        with:
+          check_name: '' # Set to empty to disable check run
+          comment_mode: off
+          json_thousands_separator: ','
+          files: 'test-*.xml'
+          github_token: ${{ secrets.GITHUB_TOKEN }}
 
   publish_results:
     name: Publish Results
     # With the tests skipped there are no reports to download.
     if: ${{ github.actor != 'dependabot[bot]' && !cancelled() && !(needs.select.result == 'success' && needs.select.outputs.acceptance == 'false') }}
-    needs: [select, acceptance_tests]
+    needs: [select, acceptance_shard]
     runs-on: hiero-smart-contracts-linux-medium
     steps:
       - name: Harden Runner
@@ -144,3 +230,28 @@ jobs:
           json_thousands_separator: ','
           files: 'test-*.xml'
           github_token: ${{ secrets.GITHUB_TOKEN }}
+
+  acceptance_gate:
+    name: Acceptance Gate
+    if: ${{ always() }}
+    needs: [select, install, acceptance_shard]
+    runs-on: hiero-smart-contracts-linux-medium
+    steps:
+      - name: Harden Runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Require every shard to pass, unless the tests were skipped
+        env:
+          SELECT_RESULT: ${{ needs.select.result }}
+          ACCEPTANCE_SELECTED: ${{ needs.select.outputs.acceptance }}
+          INSTALL_RESULT: ${{ needs.install.result }}
+          SHARDS_RESULT: ${{ needs.acceptance_shard.result }}
+        run: |
+          echo "select: ${SELECT_RESULT} (${ACCEPTANCE_SELECTED}), install: ${INSTALL_RESULT}, shards: ${SHARDS_RESULT}"
+          if [[ "${SELECT_RESULT}" == "success" && "${ACCEPTANCE_SELECTED}" == "false" ]]; then
+            echo "Acceptance tests skipped: no changed file can affect them"
+            exit 0
+          fi
+          [[ "${INSTALL_RESULT}" == "success" && "${SHARDS_RESULT}" == "success" ]]
